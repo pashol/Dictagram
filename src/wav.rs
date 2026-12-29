@@ -83,8 +83,6 @@ fn decode(path: &Path) -> Result<Vec<f32>, String> {
 
 fn ffmpeg(path: &Path) -> Result<Vec<f32>, String> {
     let mut cmd = Command::new("ffmpeg");
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000); // no console window
     let out = cmd
         .args(["-v", "error", "-i"])
         .arg(path)

@@ -61,7 +61,7 @@ fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, notify: impl Fn()) {
     let mut engine: Option<Engine> = None;
     let mut dictation: Option<Dictation> = None;
     let mut current = 0u64;
-    let mut last = String::from("fa");
+    let mut last = String::from(crate::sys::keyboard_languages().first().copied().unwrap_or("en"));
     let mut waiting: Option<Cmd> = None;
     // the words on screen always say which dictation they belong to
     let show = |d: &Dictation, id: u64| {

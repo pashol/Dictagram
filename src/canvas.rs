@@ -1,9 +1,6 @@
-//! A tiny software renderer: shapes by tiny-skia, text (Persian too) by cosmic-text, blitted by GDI.
+//! A tiny software renderer: shapes by tiny-skia, text (Persian too) by cosmic-text, sent to X11.
 use cosmic_text::{Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
 use tiny_skia::{FillRule, LineCap, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
-use windows_sys::Win32::Foundation::{HWND, POINT, SIZE};
-use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 
 pub type Rgba = [u8; 4];
 /// x, y, width, height in pixels.
@@ -163,23 +160,10 @@ impl Painter {
         Block { buffer, width: w, height: h }
     }
 
-    /// One symbol from Windows' own icon font, centred on (cx, cy).
+    /// One small symbol, centred on (cx, cy). The codes are those of the Windows icon font
+    /// the layout was made for.
     pub fn glyph(&mut self, pix: &mut Pixmap, g: char, cx: f32, cy: f32, size: f32, c: Rgba) {
-        static FLUENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let fluent = *FLUENT.get_or_init(|| std::path::Path::new("C:\\Windows\\Fonts\\SegoeIcons.ttf").exists());
-        let key: Line = (g.to_string(), size.to_bits(), 0, c, false, u8::MAX);
-        let mut block = self.laid.remove(&key).unwrap_or_else(|| {
-            let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(size, (size * 1.5).round()));
-            buffer.set_size(Some(size * 2.0), None);
-            let family = if fluent { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" };
-            let a = Attrs::new().family(Family::Name(family)).color(Color::rgba(c[0], c[1], c[2], c[3]));
-            buffer.set_rich_text([(key.0.as_str(), a.clone())], &a, Shaping::Advanced, Some(Align::Center));
-            buffer.shape_until_scroll(&mut self.fonts, false);
-            Block { buffer, width: size * 2.0, height: size * 1.5 }
-        });
-        let bottom = pix.height() as f32;
-        self.put(pix, &mut block, cx - size, cy - (size * 1.5).round() / 2.0, 0.0, bottom);
-        self.keep(key, block);
+        crate::icons::draw(pix, g, cx, cy, size, c);
     }
 
     fn keep(&mut self, key: Line, block: Block) {
@@ -310,16 +294,6 @@ impl Painter {
     }
 }
 
-fn bitmap_info(w: i32, h: i32) -> BITMAPINFO {
-    let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
-    info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-    info.bmiHeader.biWidth = w;
-    info.bmiHeader.biHeight = -h; // top row first
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info
-}
-
 /// An outline whose colour runs across the shape along `angle` (radians).
 #[allow(clippy::too_many_arguments)]
 #[allow(dead_code)]
@@ -335,30 +309,9 @@ pub fn sheen(pix: &mut Pixmap, a: Area, r: f32, from: Rgba, to: Rgba, angle: f32
     pix.stroke_path(&path, &paint, &Stroke { width, ..Stroke::default() }, Transform::identity(), None);
 }
 
-/// Shows the picture, with its transparency, as the whole of a layered window at (x, y).
-pub fn present(hwnd: HWND, pix: &Pixmap, x: i32, y: i32, alpha: u8) {
-    let (w, h) = (pix.width() as i32, pix.height() as i32);
-    unsafe {
-        let screen = GetDC(std::ptr::null_mut());
-        let dc = CreateCompatibleDC(screen);
-        let info = bitmap_info(w, h);
-        let mut bits = std::ptr::null_mut();
-        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-        if !bitmap.is_null() && !bits.is_null() {
-            let out = std::slice::from_raw_parts_mut(bits.cast::<u8>(), pix.data().len());
-            for (to, from) in out.chunks_exact_mut(4).zip(pix.data().chunks_exact(4)) {
-                to.copy_from_slice(&[from[2], from[1], from[0], from[3]]);
-            }
-            let old = SelectObject(dc, bitmap as _);
-            let (at, size, zero) = (POINT { x, y }, SIZE { cx: w, cy: h }, POINT { x: 0, y: 0 });
-            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
-            UpdateLayeredWindow(hwnd, screen, &at, &size, dc, &zero, 0, &blend, ULW_ALPHA);
-            SelectObject(dc, old);
-            DeleteObject(bitmap as _);
-        }
-        DeleteDC(dc);
-        ReleaseDC(std::ptr::null_mut(), screen);
-    }
+/// Shows the picture, with its transparency, as the whole of a floating window at (x, y).
+pub fn present(window: u32, pix: &Pixmap, x: i32, y: i32, alpha: u8) {
+    crate::x::get().present(window, pix, x, y, alpha);
 }
 
 /// `src` over `dst` with its corner at (x, y): what `draw_pixmap` does, without its pipeline.
@@ -417,30 +370,8 @@ const SHRINK: usize = 4;
 impl Backdrop {
     /// Grabs a screen rectangle. Call it while the window that will sit there is not on screen.
     pub fn grab(x: i32, y: i32, w: i32, h: i32) -> Option<Backdrop> {
-        if w <= 0 || h <= 0 {
-            return None;
-        }
-        let mut data = vec![0u8; (w * h * 4) as usize];
-        let mut ok = false;
-        unsafe {
-            let screen = GetDC(std::ptr::null_mut());
-            let dc = CreateCompatibleDC(screen);
-            let info = bitmap_info(w, h);
-            let mut bits = std::ptr::null_mut();
-            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-            if !bitmap.is_null() && !bits.is_null() {
-                let old = SelectObject(dc, bitmap as _);
-                ok = BitBlt(dc, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT) != 0;
-                if ok {
-                    std::ptr::copy_nonoverlapping(bits.cast::<u8>(), data.as_mut_ptr(), data.len());
-                }
-                SelectObject(dc, old);
-                DeleteObject(bitmap as _);
-            }
-            DeleteDC(dc);
-            ReleaseDC(std::ptr::null_mut(), screen);
-        }
-        ok.then(|| Backdrop::new(x, y, &data, w as usize, h as usize))
+        let (at, bgra) = crate::x::get().grab(x, y, w, h)?;
+        Some(Backdrop::new(at.x, at.y, &bgra, at.w as usize, at.h as usize))
     }
 
     /// From BGRA pixels whose top left corner is at (x, y) on the screen.

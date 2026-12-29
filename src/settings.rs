@@ -15,11 +15,11 @@ pub enum Tab { Dictation, Files, Languages, Models, History, About }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Item { Win(u8),
-    Tab(Tab), Subs(Style), Shortcut, Language, Mixed, Paragraphs, Paste, Enter, FindBox, PickBox(bool), PasteNote, Autostart, Words,
+    Tab(Tab), Subs(Style), Shortcut, Language, Mixed, Paragraphs, Paste, Enter, PasteNote, Autostart, Words,
     File, FileLangs, Format(&'static str), Stop, Copy, Folder, Close, Auto, Archive(&'static str), Select(&'static str), Download(usize), Remove(usize),
     Pause(usize), Discard(usize), CopyLink(usize), Row(usize), ModelsOpen, ModelsMove, Import,
     Mic, Silence, KeepHistory, ClearHistory, Entry(usize), Expand(&'static str), Use(&'static str, usize),
-    TalkKey(&'static str), PanelSize(&'static str), KeepReady(u32), Sounds, NoPeriod, Digits, Reset, Web(&'static str), DataFolder, AutoUpdate(bool), UpdateCheck, UpdateGet, UpdateInstall,
+    TalkKey(&'static str), PanelSize(&'static str), KeepReady(u32), Sounds, NoPeriod, Digits, Reset, Web(&'static str), DataFolder, 
     Forget(usize), Export, Unqueue(usize), OutHere, OutPick,
     Start, Unstage(usize), ClearStaged, Setup, Onboard(u8), Pick(usize),
 }
@@ -175,8 +175,6 @@ pub struct Model {
     pub paragraphs: bool,
     pub paste: bool,
     pub enter: bool,
-    pub find_box: bool,
-    pub largest_box: bool,
     pub paste_note: bool,
     pub autostart: bool,
     pub mic: String,
@@ -185,8 +183,6 @@ pub struct Model {
     pub folder: String,
     pub space: String,
     pub keep_history: bool,
-    pub update: crate::update::State,
-    pub auto_update: bool,
     /// (when, text), newest first.
     pub history: Vec<(String, String)>,
     pub languages: Vec<Lang>,
@@ -259,17 +255,17 @@ fn actions(state: &State, pack: usize) -> (Right, Option<Item>, Option<(&'static
 }
 
 #[derive(Clone, Copy)]
-enum Icon { Mic, Transcribe, Globe, Box, Clock, Key, Lines, Check, Enter, Power, Swap, Folder, Pen, Bin, Sound, Number, Stop, Reset, Link, Save, Size, Chip, Info, Field, Pick, Note }
+enum Icon { Mic, Transcribe, Globe, Box, Clock, Key, Lines, Check, Enter, Power, Swap, Folder, Pen, Bin, Sound, Number, Stop, Reset, Link, Save, Size, Chip, Info,  Note }
 
 fn icon_of(i: Item) -> Option<Icon> {
     Some(match i {
         Item::Shortcut => Icon::Key, Item::Language | Item::FileLangs => Icon::Globe, Item::Mixed => Icon::Swap,
         Item::Paragraphs => Icon::Lines, Item::Words => Icon::Pen, Item::Mic | Item::Auto => Icon::Mic,
         Item::Silence | Item::KeepHistory => Icon::Clock, Item::ClearHistory => Icon::Bin,
-        Item::Paste => Icon::Check, Item::Enter => Icon::Enter, Item::FindBox => Icon::Field, Item::PasteNote => Icon::Note, Item::Autostart => Icon::Power,
+        Item::Paste => Icon::Check, Item::Enter => Icon::Enter, Item::PasteNote => Icon::Note, Item::Autostart => Icon::Power,
         Item::ModelsOpen | Item::ModelsMove | Item::DataFolder => Icon::Folder, Item::Import => Icon::Box,
         Item::Sounds => Icon::Sound, Item::Digits => Icon::Number, Item::NoPeriod => Icon::Stop,
-        Item::Reset => Icon::Reset, Item::Web(_) => Icon::Link, Item::UpdateCheck => Icon::Reset, Item::UpdateGet => Icon::Box, Item::UpdateInstall => Icon::Box, Item::Export => Icon::Save,
+        Item::Reset => Icon::Reset, Item::Web(_) => Icon::Link, Item::Export => Icon::Save,
         _ => return None,
     })
 }
@@ -317,7 +313,7 @@ impl Page<'_> {
             Icon::Mic => '\u{E720}', Icon::Globe => '\u{E774}', Icon::Box => '\u{E896}',
             Icon::Clock => '\u{E81C}', Icon::Key => '\u{E765}', Icon::Lines => '\u{E8E4}', Icon::Check => '\u{E77F}',
             Icon::Enter => '\u{E751}', Icon::Power => '\u{E7E8}', Icon::Swap => '\u{E8AB}', Icon::Folder => '\u{E8B7}', Icon::Pen => '\u{E70F}', Icon::Bin => '\u{E74D}',
-            Icon::Sound => '\u{E767}', Icon::Number => '\u{E8EF}', Icon::Stop => '\u{E915}', Icon::Reset => '\u{E72C}', Icon::Link => '\u{E71B}', Icon::Save => '\u{E74E}', Icon::Size => '\u{E740}', Icon::Chip => '\u{E950}', Icon::Info => '\u{E946}', Icon::Field => '\u{E8AC}', Icon::Pick => '\u{E90E}', Icon::Note => '\u{E8BD}',
+            Icon::Sound => '\u{E767}', Icon::Number => '\u{E8EF}', Icon::Stop => '\u{E915}', Icon::Reset => '\u{E72C}', Icon::Link => '\u{E71B}', Icon::Save => '\u{E74E}', Icon::Size => '\u{E740}', Icon::Chip => '\u{E950}', Icon::Info => '\u{E946}', Icon::Note => '\u{E8BD}',
         };
         let s = self.s;
         self.p.glyph(&mut self.pix, g, x + 14.0 * s, y + 14.0 * s, 16.0 * s, c);
@@ -711,24 +707,8 @@ impl Page<'_> {
         self.hits.push((a, item));
     }
 
-    fn about(&mut self, m: &Model) {
-        use crate::update::State;
+    fn about(&mut self, _: &Model) {
         self.hero("about", 196.0, Page::paint_about);
-        let modes = [("Automatic", true), ("Manual", false)].map(|(name, on)| (name, m.auto_update == on, Item::AutoUpdate(on)));
-        self.chips("Updates", "Automatic downloads new versions from GitHub; you say when to install", &modes);
-        let check = Some(("Check now", Item::UpdateCheck));
-        let (label, note, action) = match &m.update {
-            State::Unknown => ("Not checked yet".to_string(), "", check),
-            State::Checking => ("Looking for a new version\u{2026}".into(), "", None),
-            State::Latest => ("You have the latest version".into(), "", check),
-            State::Unpublished => ("No release is published yet".into(), "", check),
-            State::Found(r) => (format!("Version {} is available", r.version), "", Some(("Download", Item::UpdateGet))),
-            State::Downloading(r) => (format!("Downloading version {}\u{2026}", r.version), "", None),
-            State::Ready(r) => (format!("Version {} is ready", r.version), "Windows asks once; settings and models stay", Some(("Install", Item::UpdateInstall))),
-            State::Failed(e) => ("The update did not work".into(), e.as_str(), Some(("Try again", Item::UpdateCheck))),
-        };
-        let (right, item) = action.map_or((Right::Nothing, None), |(t, i)| (Right::Pill(t), Some(i)));
-        self.group(vec![Row { label, note: note.into(), right, item, extra: None, badge: None }]);
         self.support();
         let visit = |name: &str, note: &str, address: &'static str| row(name, note, Right::Value("Open".into()), Item::Web(address));
         self.title("Credits");
@@ -746,7 +726,7 @@ impl Page<'_> {
             ("Telegram", "https://t.me/TheEvilenor"),
         ]);
         self.group(vec![
-            visit("Source code", "github.com/Evilenor/Dictagram", "https://github.com/Evilenor/Dictagram"),
+            visit("Source code", "Linux port of github.com/Evilenor/Dictagram", "https://github.com/Evilenor/Dictagram"),
             row("Settings and history", "Kept in your user folder", Right::Value("Open".into()), Item::DataFolder),
         ]);
         let (s, x, w, y) = (self.s, self.x, self.w, self.y);
@@ -879,7 +859,7 @@ impl Page<'_> {
     fn chips(&mut self, title: &str, note: &str, items: &[(&str, bool, Item)]) {
         self.heading();
         let (s, x, w, y) = (self.s, self.x, self.w, self.y);
-        let icon = match title { "Talk key" => Some(Icon::Mic), "Panel size" => Some(Icon::Size), "Free memory when unused" => Some(Icon::Chip), "Updates" => Some(Icon::Reset), "Which box to pick" => Some(Icon::Pick), _ => None };
+        let icon = match title { "Talk key" => Some(Icon::Mic), "Panel size" => Some(Icon::Size), "Free memory when unused" => Some(Icon::Chip), _ => None };
         let lead = if icon.is_some() { 60.0 } else { 16.0 } * s;
         let room = w - lead - 16.0 * s;
         let note = self.fit(note, room, 12.0);
@@ -1208,11 +1188,10 @@ pub fn draw(p: &mut Painter, m: &Model, w: u32, h: u32, s: f32, scroll: f32, gla
                 Some(key) => format!("Hold {key} and speak"),
                 None => format!("Press {} and speak", m.shortcut),
             }, 108.0, Page::paint_hero);
-            let keys = [("Right Ctrl", "rctrl"), ("Right Alt", "ralt"), ("Caps Lock", "caps"), ("Off", "off")]
+            let keys = [("Right Ctrl", "rctrl"), ("Right Alt", "ralt"), ("Off", "off")]
                 .map(|(name, key)| (name, m.talk == key, Item::TalkKey(key)));
             let about = match m.talk.as_str() {
-                "ralt" => "Tap twice for hands-free. AltGr characters are off while this is chosen",
-                "caps" => "Tap twice for hands-free. Caps Lock no longer changes case",
+                "ralt" => "Tap twice for hands-free. On most keyboards this is AltGr: not for typing @ or #",
                 "off" => "Only the keyboard shortcut below starts dictation",
                 _ => "Hold to talk; tap twice to keep listening hands-free",
             };
@@ -1242,16 +1221,6 @@ pub fn draw(p: &mut Painter, m: &Model, w: u32, h: u32, s: f32, scroll: f32, gla
                 row("Press Enter after pasting", "Sends chat messages by itself", Right::Switch(m.enter), Item::Enter),
                 row("Show the Ctrl + V note", "When the words may not have landed", Right::Switch(m.paste_note), Item::PasteNote),
             ]);
-            g.title("Finding the text box");
-            g.group(vec![
-                row("Find the text box for me", "When the cursor is not in one, it is put there", Right::Switch(m.find_box), Item::FindBox),
-            ]);
-            if m.find_box && m.paste {
-                let boxes = [("Bottom, for chats", false), ("Largest, for documents", true)].map(|(name, big)| (name, m.largest_box == big, Item::PickBox(big)));
-                // it belongs to the switch above, so it sits close under it
-                g.y -= 10.0 * g.s;
-                g.chips("Which box to pick", "When a window has more than one", &boxes);
-            }
             g.title("Panel and memory");
             let sizes = [("Small", "small"), ("Normal", "normal"), ("Large", "large")].map(|(name, size)| (name, m.panel == size, Item::PanelSize(size)));
             g.chips("Panel size", "How big the dictation panel appears", &sizes);
@@ -1260,7 +1229,7 @@ pub fn draw(p: &mut Painter, m: &Model, w: u32, h: u32, s: f32, scroll: f32, gla
             g.title("General");
             let armed = ARMED.load(std::sync::atomic::Ordering::Relaxed) == ARM_RESET;
             g.group(vec![
-                row("Start with Windows", "", Right::Switch(m.autostart), Item::Autostart),
+                row("Start at login", "", Right::Switch(m.autostart), Item::Autostart),
                 row(if armed { "Click again to reset everything" } else { "Reset all settings" }, "", Right::Nothing, Item::Reset),
             ]);
         }

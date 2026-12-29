@@ -104,14 +104,14 @@ pub fn render(dir: &Path) {
     let mut model = settings::Model {
         onboard: None,
         tab: Tab::Dictation, job: None, queue: Vec::new(), staged: Vec::new(), subtitles: Default::default(), file_langs: vec![("az", false), ("en", true), ("fa", true), ("tr", false)], formats: "srt,txt".into(),
-        shortcut: "Ctrl + Shift + Space".into(), talk: "rctrl".into(), panel: "normal".into(), sounds: false, no_period: false, latin_digits: true, keep_ready: 30, out_dir: String::new(), language: "Auto-Detect".into(), language_note: "Auto-Detect picks it sentence by sentence".into(), mixed: true, paragraphs: true, paste: true, enter: false, find_box: true, largest_box: false, paste_note: true, autostart: false,
+        shortcut: "Ctrl + Shift + Space".into(), talk: "rctrl".into(), panel: "normal".into(), sounds: false, no_period: false, latin_digits: true, keep_ready: 30, out_dir: String::new(), language: "Auto-Detect".into(), language_note: "Auto-Detect picks it sentence by sentence".into(), mixed: true, paragraphs: true, paste: true, enter: false, paste_note: true, autostart: false,
         languages: vec![
             lang("fa", State::Installed, true, true), lang("en", State::Installed, false, true), lang("tr", State::Installed, false, false),
             lang("ar", State::Loading { done: 13_000_000, total: 31_000_000, speed: 240_000.0, waiting: None, core: false, queued: false }, false, true), lang("de", State::Missing, false, false), lang("zh", State::Missing, false, false),
         ],
         query: String::new(), status: String::new(), hover: Some(settings::Item::Select("en")), flip: None, entered: 1.0,
-        mic: "Windows default".into(), silence: "Off".into(), folder: "C:\\Users\\you\\AppData\\Local\\Dictagram\\models".into(),
-        space: "Models use 154 MB \u{b7} 27.6 GB free on this drive".into(), keep_history: true, update: crate::update::State::Latest, auto_update: true,
+        mic: "System default".into(), silence: "Off".into(), folder: "~/.local/share/dictagram/models".into(),
+        space: "Models use 154 MB \u{b7} 27.6 GB free on this drive".into(), keep_history: true, 
         history: vec![("12-27 14:05".into(), "Can you check why the application feels slow when I speak? It should show every word immediately.".into()), ("12-27 13:58".into(), fa.into())],
         packs: [("en-fa.tzf", "English + Persian", State::Missing), ("fa.tzf", "Persian", State::Installed), ("tr-az.tzf", "Turkish + Azerbaijani", State::Installed), ("ar.tzf", "Arabic", State::Loading { done: 13_000_000, total: 31_000_000, speed: 240_000.0, waiting: None, core: false, queued: false }), ("fr-de.tzf", "French + German", State::Partial(9_000_000)), ("ja.tzf", "Japanese", State::Failed("network error: the connection was reset".into())), ("zh.tzf", "Chinese", State::Missing)]
             .into_iter().enumerate().map(|(pack, (file, title, state))| settings::Pack { pack, file, title: title.into(), bytes: 31_300_000, state }).collect(),
@@ -182,7 +182,6 @@ pub fn render(dir: &Path) {
     model.hover = None;
     page("about.png", &model, &mut p, 0.0);
     let _ = settings::draw(&mut p, &model, 885, 1600, 1.5, 0.0, false).0.save_png(dir.join("about_tall.png"));
-    model.update = crate::update::State::Ready(crate::update::Release { version: "0.2.0".into(), url: String::new(), sha256: String::new() });
     page("about_ready.png", &model, &mut p, 420.0);
 
     // what one frame of the settings window costs, at the size and scale of a 125% screen
@@ -199,74 +198,3 @@ pub fn render(dir: &Path) {
     let _ = std::fs::write(dir.join("timing.txt"), times);
 }
 
-/// `--promo DIR`: the panel in action, frame by frame at 20 a second, for the README animation.
-pub fn promo(dir: &Path) {
-    let _ = std::fs::create_dir_all(dir);
-    let mut p = Painter::new();
-    let (w, h) = (1100u32, 640u32);
-    let mut stage = Pixmap::new(w, h).expect("stage");
-    for (i, px) in stage.data_mut().chunks_exact_mut(4).enumerate() {
-        let (x, y) = ((i as u32 % w) as f32, (i as u32 / w) as f32);
-        let near = (1.0 - ((x - 550.0).powi(2) / 1.9 + (y - 640.0).powi(2)).sqrt() / 640.0).max(0.0);
-        px.copy_from_slice(&[(11.0 + 14.0 * near) as u8, (13.0 + 40.0 * near) as u8, (20.0 + 84.0 * near) as u8, 255]);
-    }
-    let scenes = [
-        ("English", "Hold right control and just speak. Your words appear while you are still talking."),
-        ("Persian", "امروز با تیم یه meeting داریم و بعدش این feature جدید رو push می‌کنیم روی GitHub."),
-    ];
-    let mut frames = Vec::new();
-    let mut view = overlay::View { language: "Auto".into(), was: String::new(), swap: 1.0, age: 0.0, copied: false, words: Vec::new(), ms: 0, level: 0.0, paused: false, finishing: false, polishing: false, clock: 0.0, message: String::new() };
-    let start = std::time::Instant::now();
-    let mut tick = 0u32;
-    let mut shoot = |view: &mut overlay::View, p: &mut Painter| {
-        let due = start + std::time::Duration::from_millis(50 * tick as u64);
-        std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
-        let t = tick as f32 * 0.05;
-        (view.age, view.clock, view.ms) = (t, t, (t * 1000.0) as u128);
-        view.swap = (view.swap + 0.14).min(1.0);
-        let (pix, _) = overlay::draw(p, view, 2.0, None);
-        let mut frame = stage.clone();
-        frame.draw_pixmap((w as i32 - pix.width() as i32) / 2, h as i32 - pix.height() as i32 - 16, pix.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-        frames.push(frame);
-        tick += 1;
-    };
-    let voice = |i: u32| ((i as f32 * 0.55).sin().abs() * 0.6 + (i as f32 * 0.19).cos().abs() * 0.4).min(1.0);
-    let mut i = 0u32;
-    for (language, text) in scenes {
-        view.words.clear();
-        view.polishing = false;
-        for _ in 0..12 {
-            view.level = 0.05;
-            shoot(&mut view, &mut p);
-        }
-        view.was = std::mem::replace(&mut view.language, language.into());
-        view.swap = 0.0;
-        for word in text.split(' ') {
-            let n = view.words.len();
-            if n >= 2 {
-                view.words[n - 2].1 = Kind::Final;
-            }
-            view.words.push((word.to_string(), Kind::Tail, false));
-            for _ in 0..5 {
-                i += 1;
-                view.level = voice(i);
-                shoot(&mut view, &mut p);
-            }
-        }
-        for word in &mut view.words {
-            word.1 = Kind::Final;
-        }
-        view.polishing = true;
-        for _ in 0..18 {
-            view.level = 0.0;
-            shoot(&mut view, &mut p);
-        }
-        view.polishing = false;
-        for _ in 0..22 {
-            shoot(&mut view, &mut p);
-        }
-    }
-    for (n, frame) in frames.iter().enumerate() {
-        let _ = frame.save_png(dir.join(format!("{n:04}.png")));
-    }
-}

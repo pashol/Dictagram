@@ -1,45 +1,54 @@
 //! The settings window: what it shows and what a click, a key or a dropped file does in it.
-use std::ptr::{null, null_mut};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, ShellExecuteW};
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use x11rb::connection::Connection;
+use x11rb::properties::WmSizeHints;
+use x11rb::protocol::Event;
+use x11rb::protocol::xproto::*;
+use x11rb::wrapper::ConnectionExt as _;
 
 use dictagram::asr::{language_name, native_name};
 use dictagram::models_dir;
 
-use crate::canvas::{self, inside};
+use crate::canvas::inside;
 use crate::settings::{self, Item, Lang, State, Tab};
-use crate::sys::{self, wide};
-use crate::{After, App, Menu, TOGGLE, after, download, downloads, history, jobs, point, with};
+use crate::sys;
+use crate::x;
+use crate::{App, Menu, Pick, download, downloads, history, jobs, keys};
 
-/// The window, hidden until asked for; also whether it got a glass backdrop, and its scale.
-pub(crate) fn create(class: &[u16], instance: HINSTANCE) -> (HWND, bool, f32) {
-    unsafe {
-        let dpi = GetDpiForSystem();
-        let s = dpi as f32 / 96.0;
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | 0x0005_0000;
-        let tall = (GetSystemMetrics(SM_CYSCREEN) - (120.0 * s) as i32).min((560.0 * s) as i32);
-        let mut r = RECT { left: 0, top: 0, right: (590.0 * s) as i32, bottom: tall };
-        AdjustWindowRectExForDpi(&mut r, style, 0, 0, dpi);
-        let page = CreateWindowExW(WS_EX_LAYERED, class.as_ptr(), wide("Dictagram Settings").as_ptr(), style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, null_mut(), null_mut(), instance, null());
-        let dark = 1i32;
-        DwmSetWindowAttribute(page, 20 as _, (&dark as *const i32).cast(), 4);
-        for (attribute, colour) in [(35, 0x0012_1212u32), (36, 0x0012_1212), (34, 0x0026_2626)] {
-            DwmSetWindowAttribute(page, attribute as _, (&colour as *const u32).cast(), 4);
-        }
-        let glass = false;
-        SetWindowPos(page, null_mut(), 0, 0, 0, 0, 0x0037);
-        DragAcceptFiles(page, 1);
-        (page, glass, s)
-    }
+/// The window, hidden until asked for, and its size. It draws its own title bar.
+pub(crate) fn create(s: f32) -> Result<(u32, (i32, i32)), String> {
+    let d = x::get();
+    let pointer = d.pointer();
+    let work = d.work_area(pointer.0, pointer.1);
+    let (w, h) = ((590.0 * s) as i32, (work.h - (80.0 * s) as i32).min((560.0 * s) as i32));
+    let (x, y) = (work.x + (work.w - w) / 2, work.y + (work.h - h) / 2);
+    let e = |e: &dyn std::fmt::Display| format!("cannot create the settings window: {e}");
+    let page = d.conn.generate_id().map_err(|x| e(&x))?;
+    let values = CreateWindowAux::new().background_pixel(d.screen.black_pixel).event_mask(
+        EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION | EventMask::LEAVE_WINDOW
+            | EventMask::KEY_PRESS | EventMask::STRUCTURE_NOTIFY | EventMask::FOCUS_CHANGE,
+    );
+    d.conn.create_window(x11rb::COPY_DEPTH_FROM_PARENT, page, d.root, x as i16, y as i16, w as u16, h as u16, 0, WindowClass::INPUT_OUTPUT, x11rb::COPY_FROM_PARENT, &values).map_err(|x| e(&x))?;
+    d.name(page, "Dictagram Settings");
+    let _ = d.conn.change_property32(PropMode::REPLACE, page, d.atom("WM_PROTOCOLS"), AtomEnum::ATOM, &[d.atom("WM_DELETE_WINDOW")]);
+    let _ = d.conn.change_property32(PropMode::REPLACE, page, d.atom("XdndAware"), AtomEnum::ATOM, &[5]);
+    // no title bar from the window manager: (flags: decorations, functions, decorations, ...)
+    let motif = d.atom("_MOTIF_WM_HINTS");
+    let _ = d.conn.change_property32(PropMode::REPLACE, page, motif, motif, &[2, 0, 0, 0, 0]);
+    let mut hints = WmSizeHints::new();
+    hints.min_size = Some(((500.0 * s) as i32, (420.0 * s) as i32));
+    hints.position = Some((x11rb::properties::WmSizeHintsSpecification::ProgramSpecified, x, y));
+    let _ = hints.set_normal_hints(&d.conn, page);
+    let icon = crate::mark::draw(64);
+    let mut data = vec![64u32, 64];
+    data.extend(icon.pixels().iter().map(|p| {
+        let c = p.demultiply();
+        u32::from_be_bytes([c.alpha(), c.red(), c.green(), c.blue()])
+    }));
+    let _ = d.conn.change_property32(PropMode::REPLACE, page, d.atom("_NET_WM_ICON"), AtomEnum::CARDINAL, &data);
+    Ok((page, (w, h)))
 }
 
 pub(crate) type Listing = (Vec<Lang>, Vec<settings::Pack>, String);
@@ -179,19 +188,15 @@ impl App {
             paragraphs: self.cfg.paragraphs,
             paste: self.cfg.paste,
             enter: self.cfg.enter,
-            find_box: self.cfg.find_box,
-            largest_box: self.cfg.largest_box,
             paste_note: self.cfg.paste_note,
-            autostart: self.cfg.autostart && !sys::autostart_blocked(),
+            autostart: self.cfg.autostart,
             languages,
-            mic: if self.cfg.mic.is_empty() { "Windows default".into() } else { self.cfg.mic.clone() },
+            mic: if self.cfg.mic.is_empty() { "System default".into() } else { self.cfg.mic.clone() },
             silence: crate::silence_name(self.cfg.auto_stop),
             packs,
             folder: models_dir().display().to_string(),
             space,
             keep_history: self.cfg.history,
-            update: crate::update::STATE.lock().unwrap().clone(),
-            auto_update: self.cfg.auto_update,
             history: if self.tab == Tab::History { self.history.iter().rev().map(|e| (e.when.clone(), e.text.clone())).collect() } else { Vec::new() },
             query: self.query.clone(),
             status: self.status.clone(),
@@ -202,37 +207,28 @@ impl App {
         }
     }
 
-    fn client(&self) -> (i32, i32) {
-        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        unsafe { GetClientRect(self.page, &mut r) };
-        (r.right, r.bottom)
-    }
-
     /// Draws the settings window, but only while someone can see it.
-    fn paint_page(&mut self) {
-        if unsafe { IsIconic(self.page) != 0 || windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.page) == 0 } { return; }
-        self.render_page();
+    pub(crate) fn paint_page(&mut self) {
+        if self.page_shown {
+            self.render_page();
+        }
     }
 
     pub(crate) fn render_page(&mut self) {
-        let (w, h) = self.client();
+        let (w, h) = self.page_size;
         if w <= 0 || h <= 0 { return; }
         let model = self.model();
         let (pix, hits, full) = settings::draw(&mut self.painter, &model, w as u32, h as u32, self.s, self.scroll, self.glass);
         (self.page_hits, self.full) = (hits, full);
-        #[cfg(feature = "uitest")]
-        crate::sys::probe("page.txt", &self.page_hits.iter().map(|(a, i)| format!("{i:?}\t{}\t{}\n", a[0] + a[2] / 2.0, a[1] + a[3] / 2.0)).collect::<String>());
-        let mut r: RECT = unsafe { std::mem::zeroed() };
-        unsafe { GetWindowRect(self.page, &mut r) };
-        canvas::present(self.page, &pix, r.left, r.top, 255);
+        x::get().paint(self.page, &pix);
     }
 
     fn animate(&self) {
-        unsafe { SetTimer(self.page, 6, 15, None) };
+        self.timers.set(6, 33);
     }
 
     fn wheel(&mut self, delta: i16) {
-        let limit = (self.full - self.client().1 as f32).max(0.0);
+        let limit = (self.full - self.page_size.1 as f32).max(0.0);
         self.scroll = (self.scroll - delta as f32 / 120.0 * 70.0 * self.s).clamp(0.0, limit);
         self.animate();
         self.refresh();
@@ -242,6 +238,8 @@ impl App {
         let item = at.and_then(|(x, y)| self.page_hits.iter().rev().find(|h| inside(h.0, x, y)).map(|h| h.1));
         if item != self.page_hover {
             self.page_hover = item;
+            let d = x::get();
+            let _ = d.conn.change_window_attributes(self.page, &ChangeWindowAttributesAux::new().cursor(cursor(item.is_some())));
             self.animate();
             self.refresh();
         }
@@ -274,7 +272,6 @@ impl App {
             Item::Paragraphs => self.cfg.paragraphs = !self.cfg.paragraphs,
             Item::Paste => self.cfg.paste = !self.cfg.paste,
             Item::Enter => self.cfg.enter = !self.cfg.enter,
-            Item::FindBox => self.cfg.find_box = !self.cfg.find_box,
             Item::PasteNote => self.cfg.paste_note = !self.cfg.paste_note,
             Item::KeepHistory => self.cfg.history = !self.cfg.history,
             Item::Sounds => {
@@ -286,7 +283,7 @@ impl App {
             Item::NoPeriod => self.cfg.no_period = !self.cfg.no_period,
             Item::Digits => self.cfg.latin_digits = !self.cfg.latin_digits,
             Item::Autostart => {
-                self.cfg.autostart = !(self.cfg.autostart && !sys::autostart_blocked());
+                self.cfg.autostart = !self.cfg.autostart;
                 sys::set_autostart(self.cfg.autostart);
             }
             _ => return,
@@ -295,9 +292,9 @@ impl App {
         self.animate();
     }
 
-    fn click_page(&mut self, x: f32, y: f32) -> Option<After> {
+    pub(crate) fn click_page(&mut self, x: f32, y: f32) {
         // later entries lie on top of earlier ones
-        let item = self.page_hits.iter().rev().find(|h| inside(h.0, x, y))?.1;
+        let Some(item) = self.page_hits.iter().rev().find(|h| inside(h.0, x, y)).map(|h| h.1) else { return };
         self.status.clear();
         // a click anywhere else gives up waiting for a new shortcut, and brings the old one back
         if self.capturing && item != Item::Shortcut {
@@ -305,38 +302,37 @@ impl App {
             self.register();
         }
         match item {
-            Item::Win(n) => unsafe {
-                if n == 2 {
-                    PostMessageW(self.page, WM_CLOSE, 0, 0);
-                } else {
-                    ShowWindow(self.page, if n == 0 { 6 } else if IsZoomed(self.page) != 0 { 9 } else { 3 });
+            Item::Win(n) => {
+                let d = x::get();
+                match n {
+                    0 => d.tell_wm(self.page, d.atom("WM_CHANGE_STATE"), [3, 0, 0, 0, 0]), // iconic
+                    1 => d.tell_wm(self.page, d.atom("_NET_WM_STATE"), [2, d.atom("_NET_WM_STATE_MAXIMIZED_VERT"), d.atom("_NET_WM_STATE_MAXIMIZED_HORZ"), 1, 0]),
+                    _ => self.close_page(),
                 }
-            },
+            }
             Item::Shortcut => {
                 self.capturing = true;
-                unsafe { UnregisterHotKey(self.main, TOGGLE) };
+                self.unregister();
             }
             Item::Language | Item::Mic | Item::Silence | Item::FileLangs => {
                 // a second click on the row that opened the list closes it
                 let toggled = self.menu_from == Some(item) && self.menu_closed.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
                 if !toggled {
-                    let mut at = POINT { x: 0, y: 0 };
-                    unsafe { GetCursorPos(&mut at) };
+                    let at = x::get().pointer();
                     let menu = match item {
                         Item::Mic => Menu::Mic,
                         Item::Silence => Menu::Silence,
                         Item::FileLangs => Menu::Files,
                         _ => Menu::Language,
                     };
-                    self.open_menu(menu, at.x, at.y);
+                    self.open_menu(menu, at.0, at.1);
                     self.menu_from = Some(item);
                 }
             }
-            Item::Mixed | Item::Paragraphs | Item::Paste | Item::Enter | Item::Autostart | Item::KeepHistory | Item::Sounds | Item::NoPeriod | Item::Digits | Item::FindBox | Item::PasteNote => self.toggle(item),
-            Item::PickBox(big) => self.cfg.largest_box = big,
+            Item::Mixed | Item::Paragraphs | Item::Paste | Item::Enter | Item::Autostart | Item::KeepHistory | Item::Sounds | Item::NoPeriod | Item::Digits | Item::PasteNote => self.toggle(item),
             Item::TalkKey(name) => {
                 self.cfg.talk_key = name.into();
-                sys::set_talk_key(name);
+                self.talk.code = sys::talk_code(name);
             }
             Item::PanelSize(name) => self.cfg.panel = name.into(),
             Item::KeepReady(seconds) => {
@@ -350,23 +346,12 @@ impl App {
                         sys::set_autostart(false);
                     }
                     self.cfg = sys::Config::new();
-                    crate::update::AUTO.store(self.cfg.auto_update, Ordering::SeqCst);
                     self.register();
                     let _ = self.tx.send(crate::worker::Cmd::Wake);
                     self.status = "All settings are back to how they were installed.".into();
                 }
             }
             Item::Web(address) => open(std::path::Path::new(address)),
-            Item::AutoUpdate(on) => {
-                self.cfg.auto_update = on;
-                crate::update::AUTO.store(on, Ordering::SeqCst);
-                if on {
-                    crate::update::check(true, crate::update_news(self.main as isize));
-                }
-            }
-            Item::UpdateCheck => crate::update::check(self.cfg.auto_update, crate::update_news(self.main as isize)),
-            Item::UpdateGet => crate::update::check(true, crate::update_news(self.main as isize)),
-            Item::UpdateInstall => crate::update::install(crate::update_news(self.main as isize)),
             Item::DataFolder => open(&sys::data_dir()),
             Item::Forget(i) => {
                 if i < self.history.len() {
@@ -374,7 +359,7 @@ impl App {
                     history::save(&self.history);
                 }
             }
-            Item::Export => return Some(After::ExportHistory),
+            Item::Export => self.dialog(Pick::History),
             Item::Unqueue(i) => {
                 let mut s = self.shared.lock().unwrap();
                 if i < s.queue.len() {
@@ -389,7 +374,7 @@ impl App {
             }
             Item::ClearStaged => self.staged.clear(),
             Item::OutHere => self.cfg.out_dir.clear(),
-            Item::OutPick => return Some(After::ChooseOut),
+            Item::OutPick => self.dialog(Pick::Out),
             Item::Tab(t) => {
                 (self.tab, self.scroll, self.entered) = (t, 0.0, Instant::now());
                 self.query.clear();
@@ -447,17 +432,17 @@ impl App {
             Item::Close => self.shared.lock().unwrap().job = None,
             Item::Copy => {
                 let text = self.shared.lock().unwrap().job.as_ref().map(|j| j.text.clone()).unwrap_or_default();
-                if sys::deliver(self.main, &text, false, false) {
+                if sys::deliver(&text, false, false) {
                     self.status = "Copied to the clipboard.".into();
                 }
             }
             Item::Folder => {
-                let dir = self.shared.lock().unwrap().job.as_ref().map(|j| wide(&j.folder.to_string_lossy()));
+                let dir = self.shared.lock().unwrap().job.as_ref().map(|j| j.folder.clone());
                 if let Some(d) = dir {
-                    unsafe { ShellExecuteW(null_mut(), wide("open").as_ptr(), d.as_ptr(), null(), null(), SW_SHOWNORMAL) };
+                    open(&d);
                 }
             }
-            Item::File => return Some(After::OpenFile),
+            Item::File => self.dialog(Pick::Open),
             Item::Words => open(&sys::words_file()),
             Item::Download(i) => self.download(i),
             Item::Pause(i) => downloads::pause(&self.board, download::PACKS[i].0),
@@ -466,7 +451,7 @@ impl App {
                 let dir = models_dir();
                 let mut links: Vec<String> = download::BASE.iter().filter(|f| !dir.join(f.0).exists()).map(|f| download::link(f.0)).collect();
                 links.push(download::link(download::PACKS[i].0));
-                if sys::deliver(self.main, &links.join("\r\n"), false, false) {
+                if sys::deliver(&links.join("\n"), false, false) {
                     self.status = format!("Copied {} link(s). Download, then use Import a file.", links.len());
                 }
             }
@@ -475,8 +460,8 @@ impl App {
                 let _ = std::fs::create_dir_all(&dir);
                 open(&dir);
             }
-            Item::ModelsMove => return Some(After::ChooseFolder),
-            Item::Import => return Some(After::Import),
+            Item::ModelsMove => self.dialog(Pick::Folder),
+            Item::Import => self.dialog(Pick::Import),
             Item::Row(_) => {}
             Item::Expand(code) => {
                 let mut open = settings::OPEN.lock().unwrap();
@@ -487,7 +472,7 @@ impl App {
             }
             Item::Entry(i) => {
                 if let Some(e) = self.history.iter().rev().nth(i)
-                    && sys::deliver(self.main, &e.text, false, false)
+                    && sys::deliver(&e.text, false, false)
                 {
                     self.status = "Copied to the clipboard.".into();
                 }
@@ -512,7 +497,6 @@ impl App {
         }
         self.cfg.save();
         self.refresh();
-        None
     }
 
     /// The buttons of the first run.
@@ -555,10 +539,10 @@ impl App {
     }
 
     fn download(&mut self, i: usize) {
-        let (shared, hwnd) = (self.shared.clone(), self.main as isize);
+        let shared = self.shared.clone();
         let post = move || {
             crate::PAGE_NEWS.store(true, std::sync::atomic::Ordering::SeqCst);
-            crate::news(hwnd);
+            crate::news();
         };
         let pack = download::PACKS[i];
         let how = match sys::talk_label(&self.cfg.talk_key) {
@@ -575,208 +559,183 @@ impl App {
         });
     }
 
-    /// A key pressed while the shortcut row is waiting.
-    fn capture(&mut self, vk: u16) {
-        if !self.capturing || matches!(vk, VK_SHIFT | VK_CONTROL | VK_MENU | VK_LWIN | VK_RWIN) {
-            return;
-        }
-        let down = |k: u16| unsafe { GetKeyState(k as i32) } < 0;
-        let mut mods = 0;
-        for (keys, bit) in [([VK_CONTROL, VK_CONTROL], MOD_CONTROL), ([VK_MENU, VK_MENU], MOD_ALT), ([VK_SHIFT, VK_SHIFT], MOD_SHIFT), ([VK_LWIN, VK_RWIN], MOD_WIN)] {
-            if keys.into_iter().any(down) {
-                mods |= bit;
-            }
-        }
-        if vk != VK_ESCAPE {
-            if mods == 0 && !(VK_F1..=VK_F24).contains(&vk) {
+    /// A key pressed while the window has the keyboard.
+    pub(crate) fn page_key(&mut self, code: u8, state: u16) {
+        let map = x::get().keymap();
+        let plain = map.sym(code, 0);
+        if self.capturing {
+            // Shift, Control, Alt, Super and friends on their own are not a shortcut yet
+            if (0xffe1..=0xffee).contains(&plain) || plain == 0xfe03 {
                 return;
             }
-            (self.cfg.mods, self.cfg.vk) = (mods, vk as u32);
-            self.cfg.save();
+            if plain != keys::ESCAPE {
+                let mods = state & (1 | 4 | 8 | 64);
+                let Some(name) = keys::describe(mods, plain) else { return };
+                self.cfg.shortcut = name;
+                self.cfg.save();
+            }
+            self.capturing = false;
+            self.register();
+            self.refresh();
+            return;
         }
-        self.capturing = false;
-        self.register();
-        self.refresh();
+        // Escape: clear the search, else close the window
+        if plain == keys::ESCAPE {
+            if self.menu_open {
+                self.close_menu();
+            } else if self.query.is_empty() {
+                self.close_page();
+            } else {
+                self.query.clear();
+                self.refresh();
+            }
+        } else if plain == 0xff08 {
+            self.type_char(8);
+        } else if state & (4 | 8 | 64) == 0 && let Some(c) = x::character(map.sym(code, usize::from(state & 1))) {
+            self.type_char(c as u32);
+        }
     }
+
+    pub(crate) fn close_page(&mut self) {
+        x::get().hide(self.page);
+        self.page_shown = false;
+        if self.capturing {
+            self.capturing = false;
+            self.register();
+        }
+        self.query.clear();
+    }
+
+    /// The wheel scrolls; a press where there is nothing to click moves or resizes the window.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn page_press(&mut self, button: u8, x: i32, y: i32, root_x: i32, root_y: i32, time: u32) {
+        match button {
+            4 => self.wheel(120),
+            5 => self.wheel(-120),
+            1 => {
+                let (w, h) = self.page_size;
+                let (l, r, t, b) = (x < 6, x >= w - 6, y < 6, y >= h - 6);
+                // the directions of _NET_WM_MOVERESIZE
+                let edge = match (t, b, l, r) {
+                    (true, _, true, _) => Some(0), (true, _, _, true) => Some(2), (_, true, _, true) => Some(4), (_, true, true, _) => Some(6),
+                    (true, ..) => Some(1), (_, _, _, true) => Some(3), (_, true, ..) => Some(5), (_, _, true, _) => Some(7),
+                    _ => None,
+                };
+                let free = !self.page_hits.iter().any(|h| inside(h.0, x as f32, y as f32));
+                if let Some(direction) = edge.or(free.then_some(8)) {
+                    let d = x::get();
+                    let _ = d.conn.ungrab_pointer(time);
+                    d.tell_wm(self.page, d.atom("_NET_WM_MOVERESIZE"), [root_x as u32, root_y as u32, direction, 1, 1]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn animate_page(&mut self) {
+        self.first_run_advance();
+        self.paint_page();
+        // long enough for the first run to melt away
+        let done = Duration::from_millis(700);
+        if !self.page_shown || (self.onboard.is_none() && !settings::moving() && self.entered.elapsed() > done && self.flip.is_none_or(|(_, t)| t.elapsed() > done)) {
+            self.timers.kill(6);
+        }
+    }
+
+    /// The window's own events, and files dragged onto it (XDND).
+    pub(crate) fn page_event(&mut self, event: Event) {
+        let d = x::get();
+        match event {
+            Event::MotionNotify(m) if m.event == self.page => self.hover_at(Some((m.event_x as f32, m.event_y as f32))),
+            Event::LeaveNotify(m) if m.event == self.page => self.hover_at(None),
+            Event::ConfigureNotify(c) if c.window == self.page => {
+                let size = (c.width as i32, c.height as i32);
+                if size != self.page_size {
+                    self.page_size = size;
+                    self.refresh();
+                }
+            }
+            Event::MapNotify(m) if m.window == self.page => {
+                self.page_shown = true;
+                self.animate();
+                self.refresh();
+            }
+            Event::UnmapNotify(m) if m.window == self.page => self.page_shown = false,
+            // left for another app while waiting for a shortcut: keep the old one working
+            Event::FocusOut(f) if f.event == self.page && self.capturing && f.mode == NotifyMode::NORMAL => {
+                self.capturing = false;
+                self.register();
+                self.refresh();
+            }
+            Event::ClientMessage(m) if m.window == self.page => {
+                let data = m.data.as_data32();
+                if m.type_ == d.atom("WM_PROTOCOLS") && data[0] == d.atom("WM_DELETE_WINDOW") {
+                    self.close_page();
+                } else if m.type_ == d.atom("XdndPosition") {
+                    let reply = ClientMessageEvent::new(32, data[0], d.atom("XdndStatus"), [self.page, 1, 0, 0, d.atom("XdndActionCopy")]);
+                    let _ = d.conn.send_event(false, data[0], EventMask::NO_EVENT, reply);
+                } else if m.type_ == d.atom("XdndDrop") {
+                    let selection = d.atom("XdndSelection");
+                    let _ = d.conn.change_property32(PropMode::REPLACE, self.page, d.atom("DICTAGRAM_DRAG"), AtomEnum::WINDOW, &[data[0]]);
+                    let _ = d.conn.convert_selection(self.page, selection, d.atom("text/uri-list"), d.atom("DICTAGRAM_DROP"), data[2]);
+                }
+                d.flush();
+            }
+            Event::SelectionNotify(n) if n.requestor == self.page && n.property != 0 => {
+                let read = |property, delete| d.conn.get_property(delete, self.page, property, AtomEnum::ANY, 0, 1 << 16).ok().and_then(|c| c.reply().ok());
+                let list = read(n.property, true).map(|r| r.value).unwrap_or_default();
+                if let Some(source) = read(d.atom("DICTAGRAM_DRAG"), true).and_then(|r| r.value32().and_then(|mut v| v.next())) {
+                    let done = ClientMessageEvent::new(32, source, d.atom("XdndFinished"), [self.page, 1, d.atom("XdndActionCopy"), 0, 0]);
+                    let _ = d.conn.send_event(false, source, EventMask::NO_EVENT, done);
+                }
+                self.stage(dropped(&list));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The local files in a text/uri-list.
+fn dropped(list: &[u8]) -> Vec<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    list.split(|&b| b == b'\r' || b == b'\n')
+        .filter_map(|line| line.strip_prefix(b"file://"))
+        .map(|rest| {
+            // skip a host name, then undo the %xx escapes
+            let path = &rest[rest.iter().position(|&b| b == b'/').unwrap_or(0)..];
+            let mut out = Vec::with_capacity(path.len());
+            let mut i = 0;
+            while i < path.len() {
+                let hex = (path[i] == b'%').then(|| path.get(i + 1..i + 3)).flatten()
+                    .and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+                out.push(hex.unwrap_or(path[i]));
+                i += if hex.is_some() { 3 } else { 1 };
+            }
+            std::ffi::OsString::from_vec(out).into()
+        })
+        .collect()
+}
+
+/// The arrow, or the hand over things that can be clicked.
+fn cursor(hand: bool) -> u32 {
+    static CURSORS: std::sync::OnceLock<[u32; 2]> = std::sync::OnceLock::new();
+    CURSORS.get_or_init(|| {
+        let d = x::get();
+        let make = |glyph: u16| {
+            let (Ok(font), Ok(cursor)) = (d.conn.generate_id(), d.conn.generate_id()) else { return 0 };
+            let _ = d.conn.open_font(font, b"cursor");
+            let _ = d.conn.create_glyph_cursor(cursor, font, font, glyph, glyph + 1, 0, 0, 0, 0xffff, 0xffff, 0xffff);
+            let _ = d.conn.close_font(font);
+            cursor
+        };
+        [make(68), make(60)] // left_ptr, hand2
+    })[usize::from(hand)]
 }
 
 fn open(path: &std::path::Path) {
-    #[cfg(feature = "uitest")]
-    return crate::sys::probe("opened.txt", &path.to_string_lossy());
-    let p = wide(&path.to_string_lossy());
-    unsafe { ShellExecuteW(null_mut(), wide("open").as_ptr(), p.as_ptr(), null(), null(), SW_SHOWNORMAL) };
-}
-
-pub(crate) unsafe extern "system" fn page_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let next = match msg {
-        WM_PAINT => unsafe {
-            let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            BeginPaint(hwnd, &mut ps);
-            with(|a| {
-                a.paint_page();
-                None
-            });
-            EndPaint(hwnd, &ps);
-            None
-        },
-        WM_TIMER if wp == 7 => with(|a| {
-            unsafe { KillTimer(a.page, 7) };
-            crate::PAGE_DUE.store(false, std::sync::atomic::Ordering::SeqCst);
-            a.paint_page();
-            None
-        }),
-        WM_ERASEBKGND => return 1,
-        WM_NCCALCSIZE if wp != 0 => unsafe {
-            if IsZoomed(hwnd) != 0 {
-                let r = &mut *(lp as *mut RECT);
-                let b = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(92);
-                (r.left, r.top, r.right, r.bottom) = (r.left + b, r.top + b, r.right - b, r.bottom - b);
-            }
-            return 0;
-        },
-        WM_NCHITTEST => unsafe {
-            let mut p = POINT { x: lp as i16 as i32, y: (lp >> 16) as i16 as i32 };
-            ScreenToClient(hwnd, &mut p);
-            let mut c: RECT = std::mem::zeroed();
-            GetClientRect(hwnd, &mut c);
-            let (l, r, t, b) = (p.x < 6, p.x >= c.right - 6, p.y < 6, p.y >= c.bottom - 6);
-            let edge = match (t, b, l, r) {
-                (true, _, true, _) => 13, (true, _, _, true) => 14, (_, true, true, _) => 16, (_, true, _, true) => 17,
-                (true, ..) => 12, (_, true, ..) => 15, (_, _, true, _) => 10, (_, _, _, true) => 11,
-                _ => 0,
-            };
-            if edge != 0 && IsZoomed(hwnd) == 0 { return edge; }
-            let mut free = false;
-            with(|a| {
-                free = !a.page_hits.iter().any(|h| inside(h.0, p.x as f32, p.y as f32));
-                None
-            });
-            return if free { 2 } else { 1 };
-        },
-        WM_DPICHANGED => {
-            let r = unsafe { &*(lp as *const RECT) };
-            with(|a| {
-                a.s = (wp & 0xffff) as f32 / 96.0;
-                None
-            });
-            unsafe { SetWindowPos(hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE) };
-            None
-        }
-        0x0006 if wp & 0xffff != 0 => with(|a| {
-            a.animate();
-            None
-        }),
-        0x0006 => with(|a| {
-            // left for another app while waiting for a shortcut: keep the old one working
-            if a.capturing {
-                a.capturing = false;
-                a.register();
-                a.refresh();
-            }
-            None
-        }),
-        0x0005 => with(|a| {
-            a.refresh();
-            None
-        }),
-        0x0024 => {
-            let s = unsafe { GetDpiForSystem() } as f32 / 96.0;
-            let info = unsafe { &mut *(lp as *mut windows_sys::Win32::UI::WindowsAndMessaging::MINMAXINFO) };
-            (info.ptMinTrackSize.x, info.ptMinTrackSize.y) = ((500.0 * s) as i32, (420.0 * s) as i32);
-            return 0;
-        }
-        WM_MOUSEWHEEL => with(|a| {
-            a.wheel((wp >> 16) as u16 as i16);
-            None
-        }),
-        WM_MOUSEMOVE => {
-            let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
-            // a test posts its moves; the real pointer is elsewhere and must not cancel them
-            if !cfg!(feature = "uitest") {
-                unsafe { TrackMouseEvent(&mut track) };
-            }
-            with(|a| {
-                a.hover_at(Some(point(lp)));
-                None
-            })
-        }
-        WM_MOUSELEAVE => with(|a| {
-            a.hover_at(None);
-            None
-        }),
-        WM_SETCURSOR if (lp & 0xffff) as u32 == HTCLIENT => {
-            let mut hand = false;
-            with(|a| {
-                hand = a.page_hover.is_some();
-                None
-            });
-            if !hand {
-                return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
-            }
-            unsafe { SetCursor(LoadCursorW(null_mut(), IDC_HAND)) };
-            return 1;
-        }
-        WM_LBUTTONUP => with(|a| a.click_page(point(lp).0, point(lp).1)),
-        WM_KEYDOWN | WM_SYSKEYDOWN => with(|a| {
-            // Escape: give up a new shortcut, else clear the search, else close the window
-            if wp as u16 != VK_ESCAPE || a.capturing {
-                a.capture(wp as u16);
-            } else if a.query.is_empty() {
-                unsafe { PostMessageW(a.page, WM_CLOSE, 0, 0) };
-            } else {
-                a.query.clear();
-                a.refresh();
-            }
-            None
-        }),
-        WM_CHAR => with(|a| {
-            a.type_char(wp as u32);
-            None
-        }),
-        WM_TIMER if wp == 6 => with(|a| {
-            a.first_run_advance();
-            a.paint_page();
-            // long enough for the first run to melt away
-            let done = Duration::from_millis(700);
-            let hidden = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(a.page) } == 0;
-            if hidden || (a.onboard.is_none() && !settings::moving() && a.entered.elapsed() > done && a.flip.is_none_or(|(_, t)| t.elapsed() > done)) {
-                unsafe { KillTimer(a.page, 6) };
-            }
-            None
-        }),
-        WM_DROPFILES => {
-            let drop = wp as HDROP;
-            let count = unsafe { DragQueryFileW(drop, u32::MAX, null_mut(), 0) };
-            let paths: Vec<std::path::PathBuf> = (0..count)
-                .map(|i| {
-                    let mut buf = [0u16; 1024];
-                    let len = unsafe { DragQueryFileW(drop, i, buf.as_mut_ptr(), buf.len() as u32) } as usize;
-                    String::from_utf16_lossy(&buf[..len]).into()
-                })
-                .collect();
-            unsafe { DragFinish(drop) };
-            with(|a| {
-                a.stage(paths);
-                None
-            })
-        }
-        WM_CLOSE => {
-            unsafe { ShowWindow(hwnd, SW_HIDE) };
-            with(|a| {
-                if a.capturing {
-                    a.capturing = false;
-                    a.register();
-                }
-                a.query.clear();
-                None
-            })
-        }
-        _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
-    };
-    if let Some(n) = next {
-        after(n);
+    if let Ok(mut child) = std::process::Command::new("xdg-open").arg(path).spawn() {
+        std::thread::spawn(move || child.wait());
     }
-    0
 }
 
 /// The first click on something that cannot be undone arms it; the second does it.
@@ -787,4 +746,14 @@ fn confirmed(code: usize) -> bool {
     }
     settings::ARMED.store(code, Relaxed);
     false
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn dropped_files_are_unescaped() {
+        let list = b"file:///tmp/a%20b.mp3\r\nfile://host/tmp/%C3%A4.wav\r\nhttp://x/y\r\n";
+        let want: Vec<std::path::PathBuf> = vec!["/tmp/a b.mp3".into(), "/tmp/\u{e4}.wav".into()];
+        assert_eq!(super::dropped(list), want);
+    }
 }

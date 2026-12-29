@@ -1,114 +1,37 @@
-<p align="center"><img src="assets/Icon/Dictagram-256.png" width="120" alt="Dictagram icon"></p>
-<h1 align="center">Dictagram</h1>
-<p align="center"><b>Private, offline voice typing for Windows</b><br>Speech to text on your own PC, built on the recognizer Telegram open-sourced.</p>
-<p align="center"><b>English</b> · <a href="docs/README.fa.md">فارسی</a> · <a href="docs/README.tr.md">Türkçe</a> · <a href="docs/README.az.md">Azərbaycanca</a> · <a href="docs/README.ru.md">Русский</a> · <a href="docs/README.ar.md">العربية</a> · <a href="docs/README.zh.md">简体中文</a></p>
-<p align="center">
-<a href="https://github.com/Evilenor/Dictagram/releases/latest"><img src="https://img.shields.io/github/v/release/Evilenor/Dictagram?style=for-the-badge&color=419CFF" alt="Latest release"></a>
-<a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue?style=for-the-badge" alt="GPL-3.0-or-later"></a>
-<img src="https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10 and 11">
-<img src="https://img.shields.io/badge/Offline-No%20cloud%2C%20no%20account-2ea44f?style=for-the-badge" alt="Offline, no cloud, no account">
-</p>
-<p align="center">
-<a href="https://github.com/Evilenor/Dictagram/releases/latest/download/Dictagram-Setup.exe"><img src="https://img.shields.io/badge/⬇_Download-Dictagram--Setup.exe-419CFF?style=for-the-badge" alt="Download Dictagram for Windows"></a>
-</p>
-<p align="center"><img src="assets/screens/dictation.webp" width="860" alt="Dictagram live dictation panel typing English, then mixed Persian and English"></p>
+# Dictagram for Linux (X11)
 
-Hold **Right Ctrl**, speak, let go. The text lands where you were typing. Your voice never leaves your computer.
+Private, offline voice typing. Hold **Right Ctrl**, speak, let go: the text lands where you were typing.
 
-Made for Telegram users, and for anyone who cares about privacy.
-
-## Why Dictagram?
-
-Most voice typing sends your voice to a server. Dictagram does the opposite: the recognizer Telegram open-sourced runs **on your PC**, so dictation works offline, with no account and nothing to upload. It is built to feel like a native part of Windows — one key, live text, paste anywhere — while staying light enough to forget it is running.
-
-## Features
-
-- **Fully offline.** No account, no cloud, no telemetry. The internet is used only to download language models and to check GitHub for updates (you can set updates to Manual).
-- **Live text** while you are still speaking, with automatic punctuation and language detection.
-- **73 languages**, mostly 30–40 MB per model, downloaded inside the app. Persian + English mixed speech is supported.
-- **Works in other apps**: finds the text box and pastes. If there is none, the words are kept and you are told to press Ctrl+V.
-- **Transcribe files**: audio and video to `.srt`, `.vtt`, `.txt`, `.lrc` and `.json`. Dictation always goes first.
-- **Light**: pure Rust, one small installer, no runtime to install. Models are unloaded when idle.
-
-## Screenshots
-
-| 🎙️ Dictation settings | 🌍 73 languages, tiny models |
-|---|---|
-| <img src="assets/screens/settings.png" width="420" alt="Dictation settings"> | <img src="assets/screens/languages.png" width="420" alt="Language and model manager"> |
-
-| 📁 Transcribe audio & video | 🎬 Subtitles in many scripts |
-|---|---|
-| <img src="assets/screens/files_ready.png" width="420" alt="Files waiting to be transcribed"> | <img src="assets/screens/files_done.png" width="420" alt="Finished subtitles in many scripts"> |
-
-| 🕘 History | ℹ️ About & updates |
-|---|---|
-| <img src="assets/screens/history.png" width="420" alt="Dictation history"> | <img src="assets/screens/about.png" width="420" alt="About page"> |
+A Linux port of [Evilenor/Dictagram](https://github.com/Evilenor/Dictagram) (Windows), on Telegram's
+open-source [TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) models. Made for XFCE on X11.
 
 ## Install
 
-**Requirements:** Windows 10 or 11 and a microphone.
+Needs Rust, plus `parec` and `pactl` (pulseaudio-utils), `zenity`, `notify-send`, `xdg-open`, and
+`ffmpeg` for video files.
 
-1. Download [`Dictagram-Setup.exe`](https://github.com/Evilenor/Dictagram/releases/latest/download/Dictagram-Setup.exe) and run it.
-2. Windows may show a SmartScreen warning because the installer is not code-signed yet. Choose **More info → Run anyway**. (The full source is in this repo if you would rather build it yourself.)
-3. Open **Languages** and download yours. For English with Persian, take **English + Persian** and **English, Russian, Ukrainian** (the stronger English model).
+    ./install.sh
 
-## How to use
+The first start asks which languages to download (about 35 MB each).
+
+## Use
 
 | Do this | To |
 |---|---|
 | Hold Right Ctrl | talk, release to paste |
 | Tap Right Ctrl twice | keep listening hands-free |
 | Ctrl + Shift + Space | start and finish |
+| Escape | throw the dictation away |
 
-The talk key and the shortcut can be changed in settings. Accuracy depends on the language, your microphone and the noise around you; names and rare words can come out wrong.
+`dictagram --toggle` starts or ends dictation (for your own shortcuts), `dictagram --quit` stops it.
+Terminals are pasted into with Ctrl + Shift + V.
 
-## Privacy
+Models are in `~/.local/share/dictagram/models`, settings and history in `~/.config/dictagram`.
 
-- Recognition runs locally with Telegram's TinyASR models — your audio is never uploaded.
-- No account, no analytics, no telemetry.
-- Network access is limited to downloading language models and, unless you set updates to Manual, checking GitHub for a newer release.
+## Differences from the Windows version
 
-## FAQ
+- It does not search a window for a text box: the text goes where the cursor is.
+- No self-update; no Caps Lock talk key.
+- X11 only, not Wayland.
 
-**Does it work without internet?**
-Yes, once your language model is downloaded. Dictation and file transcription run entirely on your PC.
-
-**Which languages are supported?**
-73, each as a small model (mostly 30–40 MB) you download inside the app from **Languages**. Mixed Persian + English speech is supported.
-
-**Why does Windows warn me about the installer?**
-The installer is not code-signed yet, so SmartScreen shows a warning for any new unsigned app. Choose **More info → Run anyway**, or build from source below.
-
-**The text did not paste. What happened?**
-If Dictagram cannot find a text box, it keeps your words and tells you to press Ctrl+V. Your dictation is also saved in **History**.
-
-**Can it make subtitles?**
-Yes. Drop audio or video files into **Transcribe** and export `.srt`, `.vtt`, `.txt`, `.lrc` or `.json`.
-
-**Is this an official Telegram app?**
-No. Dictagram is an independent project built on the recognizer Telegram open-sourced. It is not affiliated with or endorsed by Telegram.
-
-## Build from source
-
-```
-cargo build --release
-cargo build --release --manifest-path setup\Cargo.toml
-```
-
-`tools\dist.ps1` builds both and leaves the installer in `dist\`.
-
-## Credits
-
-The speech recognition is Telegram's work: the [TinyASR models](https://huggingface.co/TelegramMessenger/TinyASR) and the [tinyasr](https://github.com/dkaraush/tinyasr) engine (commit `39021c5`, in `engine/`). Dictagram turns them into a Windows app. Icons and fonts come from [Telegram for Android](https://github.com/DrKLO/Telegram) (see `assets/telegram/NOTICE.txt`), speech detection is [Silero VAD](https://github.com/snakers4/silero-vad) (MIT), and the sound dots follow the layout of TelegramMessenger/Dictator (MIT, © 2026 Telegram Messenger LLP).
-
-**An independent project, not affiliated with or endorsed by Telegram.**
-
-## Support
-
-Dictagram is free and open source. A [donation](https://the-evilenor.vercel.app/support) or a ⭐ helps it grow. Bug reports and ideas are welcome in [Issues](https://github.com/Evilenor/Dictagram/issues).
-
-[Website](https://the-evilenor.vercel.app) · [GitHub](https://github.com/Evilenor) · [X](https://x.com/evilenor0) · [Telegram](https://t.me/TheEvilenor)
-
-## License
-
-[GPL-3.0-or-later](LICENSE)
+GPL-3.0-or-later. Not affiliated with or endorsed by Telegram.

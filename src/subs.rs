@@ -59,25 +59,33 @@ fn width(text: &str) -> usize {
         .sum()
 }
 
-/// Where words end, from the dictionaries Windows ships (ICU). Byte offsets, without the 0.
+/// Where words end, from the system's ICU dictionaries. Byte offsets, without the 0.
 fn boundaries(text: &str) -> Option<Vec<usize>> {
     use std::ffi::c_void;
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
     type Open = unsafe extern "C" fn(i32, *const u8, *const u16, i32, *mut i32) -> *mut c_void;
     type Next = unsafe extern "C" fn(*mut c_void) -> i32;
     type Close = unsafe extern "C" fn(*mut c_void);
     static ICU: std::sync::OnceLock<Option<(Open, Next, Close)>> = std::sync::OnceLock::new();
-    let (open, next, close) = (*ICU.get_or_init(|| unsafe {
-        let name: Vec<u16> = "icu.dll\0".encode_utf16().collect();
-        let dll = LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if dll.is_null() {
-            return None;
-        }
-        Some((
-            std::mem::transmute::<unsafe extern "system" fn() -> isize, Open>(GetProcAddress(dll, c"ubrk_open".as_ptr().cast())?),
-            std::mem::transmute::<unsafe extern "system" fn() -> isize, Next>(GetProcAddress(dll, c"ubrk_next".as_ptr().cast())?),
-            std::mem::transmute::<unsafe extern "system" fn() -> isize, Close>(GetProcAddress(dll, c"ubrk_close".as_ptr().cast())?),
-        ))
+    let (open, next, close) = (*ICU.get_or_init(|| {
+        // the library and its functions carry the ICU version in their names
+        (60..120).rev().find_map(|v| unsafe {
+            let library = std::ffi::CString::new(format!("libicuuc.so.{v}")).ok()?;
+            let handle = libc::dlopen(library.as_ptr(), libc::RTLD_NOW);
+            if handle.is_null() {
+                return None;
+            }
+            let find = |name: &str| {
+                let name = std::ffi::CString::new(format!("{name}_{v}")).ok()?;
+                let f = libc::dlsym(handle, name.as_ptr());
+                (!f.is_null()).then_some(f)
+            };
+            // SAFETY: these are ICU's C functions with exactly these signatures.
+            Some((
+                std::mem::transmute::<*mut c_void, Open>(find("ubrk_open")?),
+                std::mem::transmute::<*mut c_void, Next>(find("ubrk_next")?),
+                std::mem::transmute::<*mut c_void, Close>(find("ubrk_close")?),
+            ))
+        })
     }))?;
     let (mut wide, mut byte_of) = (Vec::new(), Vec::new());
     for (b, c) in text.char_indices() {

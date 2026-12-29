@@ -1,19 +1,17 @@
-//! Microphone, 16 kHz mono, through the Windows wave API (Windows resamples for us).
-use std::ptr::null_mut;
+//! Microphone, 16 kHz mono, through parec (PipeWire or PulseAudio resample for us).
+use std::io::Read;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 use std::time::Instant;
-
-use windows_sys::Win32::Media::Audio::*;
 
 use crate::worker::Cmd;
 
 /// Loudness of the last 50 ms, 0..1, as f32 bits: drives the wave around the send button.
 pub static LEVEL: AtomicU32 = AtomicU32::new(0);
 
-const BUFFERS: usize = 8;
 const SAMPLES: usize = 800;
 
 pub struct Mic {
@@ -54,105 +52,40 @@ impl Drop for Mic {
     }
 }
 
-/// The microphones Windows knows, by name.
-pub fn devices() -> Vec<String> {
-    (0..unsafe { waveInGetNumDevs() }).filter_map(name_of).collect()
+/// (source name, description) of every real input, not the monitors of the outputs.
+fn sources() -> Vec<(String, String)> {
+    let Ok(out) = Command::new("pactl").args(["list", "sources"]).env("LC_ALL", "C").output() else { return Vec::new() };
+    parse_sources(&String::from_utf8_lossy(&out.stdout))
 }
 
-fn name_of(id: u32) -> Option<String> {
-    let mut caps: WAVEINCAPSW = unsafe { std::mem::zeroed() };
-    let ok = unsafe { waveInGetDevCapsW(id as usize, &mut caps, size_of::<WAVEINCAPSW>() as u32) } == 0;
-    let name = unsafe { std::ptr::addr_of!(caps.szPname).read_unaligned() };
-    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-    ok.then(|| String::from_utf16_lossy(&name[..len]))
-}
-
-/// `name`: the chosen microphone; empty, or gone, takes the Windows default.
-pub fn start(tx: Sender<Cmd>, name: &str) -> Result<Mic, String> {
-    #[cfg(feature = "uitest")]
-    if true {
-        let _ = name;
-        return Ok(from_file(tx));
+fn parse_sources(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut name = "";
+    for line in text.lines().map(str::trim) {
+        if let Some(n) = line.strip_prefix("Name: ") {
+            name = n;
+        } else if let Some(d) = line.strip_prefix("Description: ") && !name.ends_with(".monitor") {
+            out.push((name.to_string(), d.to_string()));
+        }
     }
-    let device = (0..unsafe { waveInGetNumDevs() }).find(|&i| !name.is_empty() && name_of(i).as_deref() == Some(name)).unwrap_or(WAVE_MAPPER);
-    let stop = Arc::new(AtomicBool::new(false));
-    let paused = Arc::new(AtomicBool::new(false));
-    let (stopping, pausing) = (stop.clone(), paused.clone());
-    let (ready_tx, ready_rx) = channel::<Result<(), String>>();
-    let started = Instant::now();
-    let health = Arc::new(Health::default());
-    let report = health.clone();
-    let thread = std::thread::spawn(move || unsafe {
-        let format = WAVEFORMATEX { wFormatTag: 1, nChannels: 1, nSamplesPerSec: 16_000, nAvgBytesPerSec: 32_000, nBlockAlign: 2, wBitsPerSample: 16, cbSize: 0 };
-        let mut wave: HWAVEIN = null_mut();
-        let code = waveInOpen(&mut wave, device, &format, 0, 0, CALLBACK_NULL);
-        if code != 0 {
-            let _ = ready_tx.send(Err(format!("Microphone is not available (error {code})")));
-            return;
-        }
-        let size = size_of::<WAVEHDR>() as u32;
-        let mut data = vec![[0i16; SAMPLES]; BUFFERS];
-        let mut headers: Vec<WAVEHDR> = (0..BUFFERS).map(|_| std::mem::zeroed()).collect();
-        for (h, d) in headers.iter_mut().zip(data.iter_mut()) {
-            h.lpData = d.as_mut_ptr().cast();
-            h.dwBufferLength = (SAMPLES * 2) as u32;
-            waveInPrepareHeader(wave, h, size);
-            waveInAddBuffer(wave, h, size);
-        }
-        waveInStart(wave);
-        let _ = ready_tx.send(Ok(()));
-        let mut next = 0;
-        let mut since = None;
-        loop {
-            let ending = stopping.load(Ordering::SeqCst) && (pausing.load(Ordering::Relaxed) || since.get_or_insert_with(std::time::Instant::now).elapsed().as_millis() >= 350);
-            if ending {
-                waveInReset(wave); // hands back every buffer, with what it holds
-            }
-            for _ in 0..BUFFERS {
-                if headers[next].dwFlags & WHDR_DONE == 0 {
-                    break;
-                }
-                let n = headers[next].dwBytesRecorded as usize / 2;
-                if n > 0 {
-                    report.heard_at.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
-                    if data[next][..n].iter().any(|&s| s != 0) {
-                        report.sound.store(true, Ordering::Relaxed);
-                    }
-                }
-                if n > 0 && !pausing.load(Ordering::Relaxed) {
-                    let chunk: Vec<f32> = data[next][..n].iter().map(|&s| s as f32 / 32768.0).collect();
-                    let rms = (chunk.iter().map(|x| x * x).sum::<f32>() / n as f32).sqrt();
-                    LEVEL.store((rms * 8.0).min(1.0).to_bits(), Ordering::Relaxed);
-                    let _ = tx.send(Cmd::Audio(chunk));
-                } else {
-                    LEVEL.store(0, Ordering::Relaxed);
-                }
-                if !ending {
-                    headers[next].dwBytesRecorded = 0;
-                    waveInAddBuffer(wave, &mut headers[next], size);
-                }
-                next = (next + 1) % BUFFERS;
-            }
-            if ending {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        for h in headers.iter_mut() {
-            waveInUnprepareHeader(wave, h, size);
-        }
-        waveInClose(wave);
-    });
-    ready_rx.recv().map_err(|_| "Microphone thread stopped".to_string())??;
-    Ok(Mic { stop, paused, thread: Some(thread), started, health, _awake: Default::default() })
+    out
 }
 
-/// A test build never opens a microphone: it hears the file named in DG_HITS\mic.txt, then silence.
-#[cfg(feature = "uitest")]
-fn from_file(tx: Sender<Cmd>) -> Mic {
-    let dir = std::path::PathBuf::from(std::env::var_os("DG_HITS").unwrap_or_default());
-    let named = std::fs::read_to_string(dir.join("mic.txt")).unwrap_or_default();
-    let audio = dictagram::wav::load(std::path::Path::new(named.trim())).unwrap_or_default();
+/// The microphones, by their readable names.
+pub fn devices() -> Vec<String> {
+    sources().into_iter().map(|s| s.1).collect()
+}
+
+/// `name`: the chosen microphone; empty, or gone, takes the system default.
+pub fn start(tx: Sender<Cmd>, name: &str) -> Result<Mic, String> {
+    let mut command = Command::new("parec");
+    command.args(["--raw", "--format=s16le", "--rate=16000", "--channels=1", "--latency-msec=50", "--client-name=Dictagram"]);
+    if !name.is_empty() && let Some((source, _)) = sources().into_iter().find(|s| s.1 == name) {
+        command.arg(format!("--device={source}"));
+    }
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+        .map_err(|_| "Microphone is not available. Is pulseaudio-utils installed?")?;
+    let mut pipe = child.stdout.take().ok_or("Microphone is not available")?;
     let stop = Arc::new(AtomicBool::new(false));
     let paused = Arc::new(AtomicBool::new(false));
     let (stopping, pausing) = (stop.clone(), paused.clone());
@@ -160,26 +93,51 @@ fn from_file(tx: Sender<Cmd>) -> Mic {
     let health = Arc::new(Health::default());
     let report = health.clone();
     let thread = std::thread::spawn(move || {
-        let (mut at, mut since) = (0, None);
-        for turn in 1u64.. {
+        let mut bytes = [0u8; SAMPLES * 2];
+        let mut since = None;
+        loop {
+            // the last syllable is still on its way when the key comes up
             if stopping.load(Ordering::SeqCst) && (pausing.load(Ordering::Relaxed) || since.get_or_insert_with(Instant::now).elapsed().as_millis() >= 350) {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(50 * turn).saturating_sub(started.elapsed()));
+            // a source that delivers nothing must not keep us from stopping
+            if !readable(&pipe) {
+                continue;
+            }
+            if pipe.read_exact(&mut bytes).is_err() {
+                break;
+            }
             report.heard_at.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+            let chunk: Vec<f32> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+            if chunk.iter().any(|&s| s != 0.0) {
+                report.sound.store(true, Ordering::Relaxed);
+            }
             if pausing.load(Ordering::Relaxed) {
                 LEVEL.store(0, Ordering::Relaxed);
                 continue;
             }
-            let chunk: Vec<f32> = (at..at + SAMPLES).map(|i| audio.get(i).copied().unwrap_or(0.0)).collect();
-            at += SAMPLES;
-            let rms = (chunk.iter().map(|x| x * x).sum::<f32>() / SAMPLES as f32).sqrt();
-            if rms > 0.0 {
-                report.sound.store(true, Ordering::Relaxed);
-            }
+            let rms = (chunk.iter().map(|x| x * x).sum::<f32>() / chunk.len() as f32).sqrt();
             LEVEL.store((rms * 8.0).min(1.0).to_bits(), Ordering::Relaxed);
             let _ = tx.send(Cmd::Audio(chunk));
         }
+        let _ = child.kill();
+        let _ = child.wait();
     });
-    Mic { stop, paused, thread: Some(thread), started, health, _awake: Default::default() }
+    Ok(Mic { stop, paused, thread: Some(thread), started, health, _awake: Default::default() })
+}
+
+fn readable(pipe: &std::process::ChildStdout) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut fd = libc::pollfd { fd: pipe.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: one valid pollfd for the duration of the call.
+    unsafe { libc::poll(&mut fd, 1, 50) > 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn monitors_of_outputs_are_not_microphones() {
+        let text = "Source #1\n\tName: alsa_output.x.monitor\n\tDescription: Monitor of X\nSource #2\n\tName: alsa_input.y\n\tDescription: US-2x2HR Analog Stereo\n";
+        assert_eq!(super::parse_sources(text), vec![("alsa_input.y".into(), "US-2x2HR Analog Stereo".into())]);
+    }
 }

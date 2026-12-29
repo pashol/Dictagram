@@ -119,8 +119,6 @@ pub fn spawn(shared: Arc<Mutex<Shared>>, notify: impl Fn() + Send + 'static) -> 
                 }
                 Err(_) if STOP.load(SeqCst) => set(&|j| j.state = JobState::Stopped),
                 Err(e) => {
-                    #[cfg(feature = "uitest")]
-                    crate::sys::note("errors.txt", &format!("{e}\n"));
                     set(&|j| (j.state, j.error) = (JobState::Failed, e.clone()))
                 }
             }

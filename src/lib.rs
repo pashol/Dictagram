@@ -4,13 +4,22 @@ pub mod wav;
 
 use std::path::{Path, PathBuf};
 
-/// Where the folder the user chose for the models is written down.
-pub fn models_choice() -> PathBuf {
-    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_else(|| ".".into())).join("Dictagram").join("models_path.txt")
+fn home(variable: &str, fallback: &str) -> PathBuf {
+    std::env::var_os(variable).map(PathBuf::from).filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| ".".into())).join(fallback))
 }
 
-/// DICTAGRAM_MODELS, else the folder chosen in Settings, else models/ next to the program
-/// (portable), else %LOCALAPPDATA%\Dictagram\models.
+/// Settings, history and word list.
+pub fn config_dir() -> PathBuf {
+    home("XDG_CONFIG_HOME", ".config").join("dictagram")
+}
+
+/// Where the folder the user chose for the models is written down.
+pub fn models_choice() -> PathBuf {
+    config_dir().join("models_path.txt")
+}
+
+/// DICTAGRAM_MODELS, else the folder chosen in Settings, else ~/.local/share/dictagram/models.
 pub fn models_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("DICTAGRAM_MODELS") {
         return d.into();
@@ -19,11 +28,7 @@ pub fn models_dir() -> PathBuf {
     if let Some(d) = chosen.filter(|d| d.is_dir()) {
         return d;
     }
-    let beside = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("models")));
-    if let Some(d) = beside.filter(|d| d.is_dir()) {
-        return d;
-    }
-    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into())).join("Dictagram").join("models")
+    home("XDG_DATA_HOME", ".local/share").join("dictagram").join("models")
 }
 
 /// Transcribes an audio file: cut at its pauses, each stretch gets its own language and the

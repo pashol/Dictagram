@@ -1,34 +1,7 @@
 //! Choosing where the models live, and moving them there.
 use std::path::{Path, PathBuf};
 
-use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
-use windows_sys::Win32::UI::Shell::{BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListW};
-
 use dictagram::{models_choice, models_dir};
-
-use crate::sys::wide;
-
-/// The Windows folder picker.
-pub fn choose(owner: HWND, title: &str) -> Option<PathBuf> {
-    #[cfg(feature = "uitest")]
-    return { let _ = (owner, title); crate::sys::picked().into_iter().next() };
-    let title = wide(title);
-    let mut buf = [0u16; 1024];
-    unsafe {
-        CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
-        let mut info: BROWSEINFOW = std::mem::zeroed();
-        (info.hwndOwner, info.lpszTitle, info.ulFlags) = (owner, title.as_ptr(), BIF_NEWDIALOGSTYLE | BIF_RETURNONLYFSDIRS);
-        let id = SHBrowseForFolderW(&info);
-        if id.is_null() {
-            return None;
-        }
-        let ok = SHGetPathFromIDListW(id, buf.as_mut_ptr()) != 0;
-        CoTaskMemFree(id.cast());
-        let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
-        ok.then(|| String::from_utf16_lossy(&buf[..len]).into())
-    }
-}
 
 fn is_model(name: &str) -> bool {
     name.ends_with(".tzf") || name.ends_with(".gz.part") || ["silero_vad.onnx", "tinylid.bin", "tinypar.tpar"].contains(&name)

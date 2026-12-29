@@ -1,17 +1,10 @@
 //! Downloads the official model files with resume, checks each against its git object id, and
-//! unzips it. Two sources, patient retries, and files fetched by hand can be brought in. Uses the
-//! Windows HTTP stack, so the system proxy is honoured.
-use std::io::Write;
+//! unzips it. Two sources, patient retries, and files fetched by hand can be brought in. A proxy
+//! set in the environment is honoured.
+use std::io::{Read, Write};
 use std::path::Path;
-use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
-
-use windows_sys::Win32::Networking::WinHttp::*;
-use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA1_ALG_HANDLE, BCryptHash};
-use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-
-use crate::sys::wide;
 
 /// The same files in two official places: the engine author's repository (pinned commit) and
 /// Telegram's page on Hugging Face.
@@ -72,17 +65,6 @@ pub const PACKS: [Pack; 38] = [
     ("yue.tzf", 39728127, "072482a3ba57013df0d1028769ff7af8dfa1e42d"),
 ];
 
-struct Handle(*mut core::ffi::c_void);
-impl Drop for Handle {
-    fn drop(&mut self) {
-        unsafe { WinHttpCloseHandle(self.0) };
-    }
-}
-
-fn handle(h: *mut core::ffi::c_void) -> Result<Handle, String> {
-    if h.is_null() { Err(format!("network error: {}", std::io::Error::last_os_error())) } else { Ok(Handle(h)) }
-}
-
 pub const STOPPED: &str = "stopped";
 
 pub enum News {
@@ -114,63 +96,59 @@ pub fn discard(dir: &Path, name: &str) {
 /// Free bytes on the drive that holds `dir`.
 pub fn free_space(dir: &Path) -> Option<u64> {
     let there = dir.ancestors().find(|d| d.is_dir())?;
-    let mut free = 0u64;
-    let ok = unsafe { GetDiskFreeSpaceExW(wide(&there.to_string_lossy()).as_ptr(), &mut free, null_mut(), null_mut()) };
-    (ok != 0).then_some(free)
+    let path = std::ffi::CString::new(there.as_os_str().as_encoded_bytes()).ok()?;
+    // SAFETY: a zeroed statvfs is a valid out parameter and `path` is NUL terminated.
+    let mut info: libc::statvfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statvfs(path.as_ptr(), &mut info) } == 0).then(|| info.f_bavail * info.f_frsize)
 }
 
 /// Appends what the server still has to `part`.
 fn pull((host, root): (&str, &str), name: &str, part: &Path, stop: &AtomicBool, report: &dyn Fn(News)) -> Result<(), String> {
     let have = std::fs::metadata(part).map_or(0, |m| m.len());
-    let fail = || format!("network error: {}", std::io::Error::last_os_error());
-    unsafe {
-        let session = handle(WinHttpOpen(wide("Dictagram").as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0))?;
-        WinHttpSetTimeouts(session.0, 20_000, 20_000, 30_000, 30_000);
-        let connect = handle(WinHttpConnect(session.0, wide(host).as_ptr(), 443, 0))?;
-        let path = wide(&format!("{root}{name}.gz"));
-        let request = handle(WinHttpOpenRequest(connect.0, wide("GET").as_ptr(), path.as_ptr(), null(), null(), null(), WINHTTP_FLAG_SECURE))?;
-        let range = wide(&format!("Range: bytes={have}-"));
-        let (headers, len) = if have > 0 { (range.as_ptr(), (range.len() - 1) as u32) } else { (null(), 0) };
-        if WinHttpSendRequest(request.0, headers, len, null(), 0, 0, 0) == 0 || WinHttpReceiveResponse(request.0, null_mut()) == 0 {
-            return Err(fail());
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .https_only(true)
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_recv_response(Some(Duration::from_secs(20)))
+        .timeout_recv_body(Some(Duration::from_secs(600)))
+        .user_agent("Dictagram")
+        .build()
+        .into();
+    let mut request = agent.get(format!("https://{host}{root}{name}.gz"));
+    if have > 0 {
+        request = request.header("Range", format!("bytes={have}-"));
+    }
+    let mut response = request.call().map_err(|e| format!("network error: {e}"))?;
+    let mut done = match response.status().as_u16() {
+        206 => have,
+        200 => 0,
+        416 => {
+            let _ = std::fs::remove_file(part);
+            return Err("the half-finished file was unusable, starting again".into());
         }
-        let (mut status, mut n) = (0u32, 4u32);
-        WinHttpQueryHeaders(request.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, null(), (&mut status as *mut u32).cast(), &mut n, null_mut());
-        let mut done = match status {
-            206 => have,
-            200 => 0,
-            416 => {
-                let _ = std::fs::remove_file(part);
-                return Err("the half-finished file was unusable, starting again".into());
-            }
-            s => return Err(format!("server answered {s}")),
-        };
-        let mut file = std::fs::OpenOptions::new().create(true).write(true).append(done > 0).truncate(done == 0).open(part).map_err(|e| e.to_string())?;
-        let mut buf = vec![0u8; 16 * 1024];
-        loop {
-            if stop.load(Relaxed) {
-                return Err(STOPPED.into());
-            }
-            let mut read = 0u32;
-            if WinHttpReadData(request.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read) == 0 {
-                return Err(fail());
-            }
-            if read == 0 {
-                return Ok(());
-            }
-            file.write_all(&buf[..read as usize]).map_err(|e| e.to_string())?;
-            done += read as u64;
-            report(News::Have(done));
+        s => return Err(format!("server answered {s}")),
+    };
+    let mut file = std::fs::OpenOptions::new().create(true).write(true).append(done > 0).truncate(done == 0).open(part).map_err(|e| e.to_string())?;
+    let mut body = response.body_mut().as_reader();
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        if stop.load(Relaxed) {
+            return Err(STOPPED.into());
         }
+        let read = body.read(&mut buf).map_err(|e| format!("network error: {e}"))?;
+        if read == 0 {
+            return Ok(());
+        }
+        file.write_all(&buf[..read]).map_err(|e| e.to_string())?;
+        done += read as u64;
+        report(News::Have(done));
     }
 }
 
 fn blob_id(data: &[u8]) -> String {
-    let mut all = format!("blob {}\0", data.len()).into_bytes();
-    all.extend_from_slice(data);
-    let mut out = [0u8; 20];
-    unsafe { BCryptHash(BCRYPT_SHA1_ALG_HANDLE, null(), 0, all.as_ptr(), all.len() as u32, out.as_mut_ptr(), 20) };
-    out.iter().map(|b| format!("{b:02x}")).collect()
+    use sha1::{Digest, Sha1};
+    let hash = Sha1::new().chain_update(format!("blob {}\0", data.len())).chain_update(data).finalize();
+    hash.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The deflate stream inside a gzip file.
@@ -273,4 +251,13 @@ pub fn import(dir: &Path, path: &Path) -> Result<&'static str, String> {
     place(dir, pack.0, &data)?;
     discard(dir, pack.0);
     Ok(pack.0)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn blob_id_is_gits() {
+        // `printf 'hello\n' | git hash-object --stdin`
+        assert_eq!(super::blob_id(b"hello\n"), "ce013625030ba8dba906f756967f9e9ca394464a");
+    }
 }
