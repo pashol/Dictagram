@@ -7,6 +7,11 @@ open-source [TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) models. 
 
 ## Install
 
+**Download** (x86_64, built on Ubuntu 26.04): take the `.tar.gz` from the
+[latest release](https://github.com/pashol/Dictagram/releases/latest), unpack it and run `./install.sh`.
+
+**From source:**
+
 Needs Rust, plus `parec` and `pactl` (pulseaudio-utils), `zenity`, `notify-send`, `xdg-open`, and
 `ffmpeg` for video files.
 
