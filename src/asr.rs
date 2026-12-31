@@ -141,6 +141,8 @@ pub struct Engine {
     pub mixed: bool,
     /// Long text is split into paragraphs.
     paragraphs: bool,
+    /// The accurate pass failed somewhere and the live words were kept: worth telling the person.
+    pub missed: bool,
     /// The last language not written in Latin letters.
     home: String,
 }
@@ -185,7 +187,7 @@ impl Engine {
         lid.set_vad(&vad).map_err(|e| format!("silero_vad.onnx: {e}"))?;
         let threads = std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(1, 4));
         lid.set_threads(threads);
-        Ok(Engine { dir, lid, loaded: HashMap::new(), only: Vec::new(), threads, phrases: Vec::new(), rules: Vec::new(), mixed: true, paragraphs: true, home: "fa".into() })
+        Ok(Engine { dir, lid, loaded: HashMap::new(), only: Vec::new(), threads, phrases: Vec::new(), rules: Vec::new(), mixed: true, paragraphs: true, missed: false, home: "fa".into() })
     }
 
     pub fn set_paragraphs(&mut self, on: bool) {
@@ -257,6 +259,11 @@ impl Engine {
             all.retain(|l| self.only.contains(l));
         }
         all
+    }
+
+    /// Where automatic mode starts when your own language cannot judge: see [`opening`].
+    fn opening(&self, last: &str) -> Option<String> {
+        opening(&self.allowed(), &self.only, last).or_else(|| self.langs().first().cloned())
     }
 
     fn detect_among(&self, audio: &[f32], langs: &[&str]) -> Option<(String, f32)> {
@@ -432,9 +439,10 @@ impl Engine {
         if !latin_script(&lang) {
             self.home = lang.clone();
         }
-        self.read_again(audio, &lang, &mut words)?;
+        // the helping passes only add words: one that fails must not take the good reading with it
+        let _ = self.read_again(audio, &lang, &mut words);
         if self.mixed {
-            self.second_ear(audio, &lang, &mut words)?;
+            let _ = self.second_ear(audio, &lang, &mut words);
         }
         Ok((lang, replaced_words(words, &self.rules)))
     }
@@ -568,11 +576,7 @@ impl Dictation {
         let lang = match forced {
             Some(l) => l.to_string(),
             // the judge shows both its own speech and English from the first word
-            None => match e.judge() {
-                Some(j) => j,
-                None if e.pack(first).is_some() => first.to_string(),
-                None => e.langs().first().cloned().ok_or("No language model installed")?,
-            },
+            None => e.judge().or_else(|| e.opening(first)).ok_or("No language model installed")?,
         };
         let mut d = Dictation {
             audio: Vec::new(), offset: 0.0, session: None, model: None, lang: String::new(), forced: forced.is_some(), sure: false,
@@ -807,7 +811,9 @@ impl Dictation {
 
     /// The accurate pass over `head`, whose words the live pass showed as `heard`.
     fn take(&mut self, e: &mut Engine, head: &[f32], heard: Vec<Word>) -> Result<(), String> {
-        let (lang, mut words) = e.sentence(head, &self.lang, self.forced, self.sure)?;
+        let read = e.sentence(head, &self.lang, self.forced, self.sure);
+        let (lang, mut words, missed) = read_or_heard(read, &self.lang, &heard, &self.rules)?;
+        e.missed |= missed;
         // a second reading must not swallow what was already on screen
         // (moving back into your own script is proven by the letters, so it may be shorter)
         let floor = if lang != self.lang && !latin_script(&lang) { 4 } else { 7 };
@@ -907,9 +913,32 @@ impl Dictation {
         self.session = None;
         let head = std::mem::take(&mut self.audio);
         let heard = self.heard();
-        self.take(e, &head, heard)?;
+        if let Err(why) = self.take(e, &head, heard) {
+            // nothing came of the last sentence: the finished ones are still worth pasting
+            if self.done.is_empty() {
+                return Err(why);
+            }
+            e.missed = true;
+        }
         Ok((self.lang, self.done))
     }
+}
+
+/// The accurate reading, or what was already on screen when it failed (then true): words that
+/// were heard are never thrown away.
+fn read_or_heard(read: Result<(String, Vec<Word>), String>, lang: &str, heard: &[Word], rules: &Rules) -> Result<(String, Vec<Word>, bool), String> {
+    match read {
+        Ok((lang, words)) => Ok((lang, words, false)),
+        Err(_) if !heard.is_empty() => Ok((lang.to_string(), replaced_words(heard.to_vec(), rules), true)),
+        Err(why) => Err(why),
+    }
+}
+
+/// The last language used, else the first of `only` (your keyboards' come first), else any
+/// allowed one: never one that is archived.
+fn opening(allowed: &[String], only: &[String], last: &str) -> Option<String> {
+    let last = last.to_string();
+    std::iter::once(&last).chain(only).find(|l| allowed.contains(l)).or_else(|| allowed.first()).cloned()
 }
 
 /// What is pasted, after the choices in Settings: without the last full stop, with 0-9 for numbers.
@@ -943,6 +972,21 @@ mod tests {
 
     fn word(text: &str) -> Word {
         Word { text: text.into(), start: 0.0, end: 0.0, join: false }
+    }
+
+    #[test]
+    fn heard_words_survive_a_failed_reading() {
+        let rules = Rules::default();
+        let (lang, words, missed) = read_or_heard(Err("boom".into()), "de", &[word("Hallo")], &rules).unwrap();
+        assert_eq!((lang.as_str(), join(&words).as_str(), missed), ("de", "Hallo", true));
+        assert!(read_or_heard(Err("boom".into()), "de", &[], &rules).is_err());
+    }
+
+    #[test]
+    fn automatic_mode_never_opens_in_an_archived_language() {
+        let list = |t: &str| t.split(' ').map(String::from).collect::<Vec<_>>();
+        assert_eq!(opening(&list("en de"), &list("de en"), "fr").as_deref(), Some("de"));
+        assert_eq!(opening(&list("en de"), &list("de en"), "en").as_deref(), Some("en"));
     }
 
     #[test]

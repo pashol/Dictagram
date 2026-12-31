@@ -27,7 +27,17 @@ pub fn load() -> Vec<Entry> {
 
 pub fn save(list: &[Entry]) {
     let text: String = list.iter().map(|e| format!("{}\t{}\n", e.when, escape(&e.text))).collect();
-    let _ = std::fs::write(file(), text);
+    let _ = replace(&file(), &text);
+}
+
+/// Written beside and then swapped in, so a power cut leaves the old list rather than half of one.
+fn replace(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let new = path.with_extension("new");
+    let mut out = std::fs::File::create(&new)?;
+    out.write_all(text.as_bytes())?;
+    out.sync_all()?;
+    std::fs::rename(new, path)
 }
 
 pub fn add(list: &mut Vec<Entry>, text: &str) {

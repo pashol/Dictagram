@@ -70,7 +70,8 @@ impl Config {
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             match k {
-                "shortcut" => c.shortcut = v.to_string(),
+                // one that would swallow typing (Shift + a letter, once accepted) is not taken over
+                "shortcut" if crate::keys::parse(v).is_some_and(|(mods, sym)| crate::keys::describe(mods, sym).is_some()) => c.shortcut = v.to_string(),
                 "lang" => c.lang = v.to_string(),
                 "mixed" => c.mixed = v == "true",
                 "paragraphs" => c.paragraphs = v == "true",
@@ -172,6 +173,12 @@ fn set_clipboard(text: &str) -> bool {
 /// Terminals take Ctrl+V for something else: they paste with Shift as well.
 fn is_terminal(class: &str) -> bool {
     class.split_whitespace().any(|n| n.ends_with("terminal") || ["kitty", "alacritty", "xterm", "konsole", "tilix", "terminator", "urxvt", "st-256color", "wezterm", "ghostty", "foot"].contains(&n) || n == "org.wezfurlong.wezterm" || n == "com.mitchellh.ghostty")
+}
+
+/// True when `window` is not where the words were meant to go: `target` is another program's,
+/// or gone. 0: no window was meant in particular.
+pub fn strayed(target: u32, window: u32, pid: impl Fn(u32) -> Option<u32>) -> bool {
+    target != 0 && target != window && pid(target).is_none_or(|p| pid(window) != Some(p))
 }
 
 /// While keys of our own making are on their way, they must not count as typed by the user.
@@ -478,6 +485,21 @@ mod tests {
         let back = Config::parse(&c.text());
         assert_eq!(back.text(), c.text());
         assert_eq!(back.shortcut_name(), "Alt + F9");
+    }
+
+    #[test]
+    fn a_saved_shift_shortcut_is_dropped() {
+        assert_eq!(Config::parse("shortcut=shift+a").shortcut, "ctrl+shift+space");
+        assert_eq!(Config::parse("shortcut=alt+f9").shortcut, "alt+f9");
+    }
+
+    #[test]
+    fn words_never_go_to_another_program() {
+        // windows 1 and 2 are one program's, 3 another's, 9 is gone
+        let pid = |w: u32| match w { 1 | 2 => Some(10), 3 => Some(30), _ => None };
+        assert!(!strayed(0, 3, pid), "no particular window was meant");
+        assert!(!strayed(1, 1, pid) && !strayed(1, 2, pid) && !strayed(8, 8, pid));
+        assert!(strayed(1, 3, pid) && strayed(9, 3, pid) && strayed(1, 8, pid));
     }
 
     #[test]

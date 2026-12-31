@@ -1,4 +1,5 @@
 //! File transcription on its own thread and engine: it never blocks dictation and steps aside while you speak.
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
@@ -76,7 +77,8 @@ pub fn spawn(shared: Arc<Mutex<Shared>>, notify: impl Fn() + Send + 'static) -> 
                 s.job = Some(Job { folder, path: r.path.clone(), progress: 0.0, text: String::new(), state: JobState::Running, error: String::new(), cues: Vec::new(), saved: String::new() });
             }
             notify();
-            let out = (|| -> Result<(String, Vec<(f32, String)>, String), String> {
+            // a panic fails this file only: without this the thread died and no later file ever ran
+            let out = catch_unwind(AssertUnwindSafe(|| -> Result<(String, Vec<(f32, String)>, String), String> {
                 if engine.is_none() {
                     engine = Some(Engine::open(models_dir())?);
                 }
@@ -84,6 +86,7 @@ pub fn spawn(shared: Arc<Mutex<Shared>>, notify: impl Fn() + Send + 'static) -> 
                 (e.mixed, e.only) = (r.mixed, if r.only.is_empty() { crate::sys::languages() } else { r.only.clone() });
                 let _awake = crate::sys::Awake::default();
                 (e.phrases, e.rules) = crate::sys::phrases();
+                e.set_paragraphs(crate::sys::Config::load().paragraphs);
                 let (_, words) = transcribe_file(e, &r.path, r.forced.as_deref(), &mut |p, words| {
                     let text = join(words);
                     if DICTATING.load(SeqCst) {
@@ -106,7 +109,11 @@ pub fn spawn(shared: Arc<Mutex<Shared>>, notify: impl Fn() + Send + 'static) -> 
                 let saved: Vec<String> = written.iter().filter_map(|p| p.extension()).map(|x| format!(".{}", x.to_string_lossy())).collect();
                 let cues = subs::cues(&words, r.style).iter().map(|c| (c.start, c.text())).collect();
                 Ok((join(&words), cues, saved.join(" ")))
-            })();
+            }))
+            .unwrap_or_else(|_| {
+                engine = None; // the next file loads the models afresh
+                Err("This file could not be transcribed: the recognizer stopped unexpectedly".into())
+            });
             match out {
                 Ok((text, cues, saved)) => {
                     let name = r.path.file_name().unwrap_or_default().to_string_lossy().into_owned();

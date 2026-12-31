@@ -103,7 +103,7 @@ pub fn free_space(dir: &Path) -> Option<u64> {
 }
 
 /// Appends what the server still has to `part`.
-fn pull((host, root): (&str, &str), name: &str, part: &Path, stop: &AtomicBool, report: &dyn Fn(News)) -> Result<(), String> {
+fn pull((host, root): (&str, &str), name: &str, part: &Path, most: u64, stop: &AtomicBool, report: &dyn Fn(News)) -> Result<(), String> {
     let have = std::fs::metadata(part).map_or(0, |m| m.len());
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .https_only(true)
@@ -119,7 +119,7 @@ fn pull((host, root): (&str, &str), name: &str, part: &Path, stop: &AtomicBool, 
         request = request.header("Range", format!("bytes={have}-"));
     }
     let mut response = request.call().map_err(|e| format!("network error: {e}"))?;
-    let mut done = match response.status().as_u16() {
+    let done = match response.status().as_u16() {
         206 => have,
         200 => 0,
         416 => {
@@ -129,7 +129,16 @@ fn pull((host, root): (&str, &str), name: &str, part: &Path, stop: &AtomicBool, 
         s => return Err(format!("server answered {s}")),
     };
     let mut file = std::fs::OpenOptions::new().create(true).write(true).append(done > 0).truncate(done == 0).open(part).map_err(|e| e.to_string())?;
-    let mut body = response.body_mut().as_reader();
+    receive(response.body_mut().as_reader(), &mut file, done, most, stop, report).inspect_err(|e| {
+        if e == TOO_MUCH {
+            let _ = std::fs::remove_file(part);
+        }
+    })
+}
+
+const TOO_MUCH: &str = "the server sent far more than the file holds";
+
+fn receive(mut body: impl Read, file: &mut impl Write, mut done: u64, most: u64, stop: &AtomicBool, report: &dyn Fn(News)) -> Result<(), String> {
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         if stop.load(Relaxed) {
@@ -141,6 +150,10 @@ fn pull((host, root): (&str, &str), name: &str, part: &Path, stop: &AtomicBool, 
         }
         file.write_all(&buf[..read]).map_err(|e| e.to_string())?;
         done += read as u64;
+        // a broken server or proxy must not fill the drive
+        if done > most {
+            return Err(TOO_MUCH.into());
+        }
         report(News::Have(done));
     }
 }
@@ -175,17 +188,28 @@ fn gunzip(d: &[u8]) -> Result<Vec<u8>, String> {
 /// Written beside and renamed into place, so a half-written model is never taken for a whole one.
 fn place(dir: &Path, name: &str, data: &[u8]) -> Result<(), String> {
     let new = dir.join(format!("{name}.new"));
-    std::fs::write(&new, data).and_then(|_| std::fs::rename(&new, dir.join(name))).map_err(|e| {
+    // on the disk before it takes the name: a power cut must not leave an empty "model"
+    let write = || -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&new)?;
+        file.write_all(data)?;
+        file.sync_all()
+    };
+    write().and_then(|_| std::fs::rename(&new, dir.join(name))).map_err(|e| {
         let _ = std::fs::remove_file(&new);
         format!("could not save {name}: {e}")
     })
+}
+
+/// An empty file is not a model: it is fetched again.
+fn present(file: &Path) -> bool {
+    std::fs::metadata(file).is_ok_and(|m| m.len() > 0)
 }
 
 /// Fetches one file, carrying on where an earlier try stopped. Gives up only after about four
 /// minutes in which nothing at all arrives.
 pub fn fetch(dir: &Path, pack: Pack, stop: &AtomicBool, report: &dyn Fn(News)) -> Result<(), String> {
     let (name, size, id) = pack;
-    if dir.join(name).exists() {
+    if present(&dir.join(name)) {
         return Ok(());
     }
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -197,7 +221,7 @@ pub fn fetch(dir: &Path, pack: Pack, stop: &AtomicBool, report: &dyn Fn(News)) -
     let (mut failures, mut source) = (0u32, 0usize);
     while length() < size as u64 {
         let before = length();
-        let result = pull(SOURCES[source], name, &part, stop, report);
+        let result = pull(SOURCES[source], name, &part, size as u64 + (1 << 20), stop, report);
         if stop.load(Relaxed) {
             return Err(STOPPED.into());
         }
@@ -248,6 +272,12 @@ pub fn import(dir: &Path, path: &Path) -> Result<&'static str, String> {
         return Ok(pack.0);
     }
     let pack = known.find(|p| p.0 == file && p.0.ends_with(".tzf") && data.starts_with(b"TZF")).ok_or(UNKNOWN)?;
+    // a cut or damaged file must not take the place of a model that works: it has to load first
+    if let Ok(vad) = std::fs::read(dir.join("silero_vad.onnx"))
+        && tinyasr::Models::load(tinyasr::Files { asr: &data, vad: &vad }).is_err()
+    {
+        return Err("this model file is damaged or incomplete".into());
+    }
     place(dir, pack.0, &data)?;
     discard(dir, pack.0);
     Ok(pack.0)
@@ -255,6 +285,33 @@ pub fn import(dir: &Path, path: &Path) -> Result<&'static str, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_flood_is_stopped_and_an_empty_file_is_no_model() {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut out = Vec::new();
+        assert!(super::receive(&[0u8; 100][..], &mut out, 0, 99, &stop, &|_| {}).is_err());
+        assert!(super::receive(&[0u8; 100][..], &mut out, 0, 100, &stop, &|_| {}).is_ok());
+        let empty = std::env::temp_dir().join(format!("dictagram-empty-{}", std::process::id()));
+        std::fs::write(&empty, "").unwrap();
+        assert!(!super::present(&empty));
+        std::fs::remove_file(empty).unwrap();
+    }
+
+    /// Needs the installed speech detector: cargo test -- --ignored damaged
+    #[test]
+    #[ignore]
+    fn a_damaged_import_leaves_the_working_model() {
+        let dir = std::env::temp_dir().join(format!("dictagram-import-{}", std::process::id()));
+        let models = dir.join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::copy(dictagram::models_dir().join("silero_vad.onnx"), models.join("silero_vad.onnx")).unwrap();
+        std::fs::write(models.join("fa.tzf"), "the working one").unwrap();
+        std::fs::write(dir.join("fa.tzf"), "TZF cut off").unwrap();
+        assert!(super::import(&models, &dir.join("fa.tzf")).is_err());
+        assert_eq!(std::fs::read_to_string(models.join("fa.tzf")).unwrap(), "the working one");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn blob_id_is_gits() {
         // `printf 'hello\n' | git hash-object --stdin`

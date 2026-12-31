@@ -101,6 +101,11 @@ impl Display {
         self.flush();
     }
 
+    /// The process a window belongs to, if it says.
+    pub fn pid_of(&self, window: Window) -> Option<u32> {
+        self.cardinals(window, self.atom("_NET_WM_PID")).first().copied()
+    }
+
     /// The lower-cased WM_CLASS of a window, both names.
     pub fn class_of(&self, window: Window) -> String {
         self.conn.get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64).ok()

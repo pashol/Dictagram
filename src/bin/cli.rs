@@ -36,6 +36,10 @@ fn run() -> Result<(), String> {
     if files.is_empty() {
         return Err("usage: cli [--lang xx] [--export] [--no-mixed] [--out file.tsv] audio files".into());
     }
+    // the result file is emptied first, so it must not be one of the recordings
+    if out.as_ref().is_some_and(|out| is_one_of(out.as_ref(), &files)) {
+        return Err("--out names one of the audio files".into());
+    }
     let mut e = Engine::open(models_dir())?;
     e.mixed = mixed;
     e.only = only;
@@ -55,4 +59,23 @@ fn run() -> Result<(), String> {
         writeln!(sink, "{name}\t{lang}\t1.00\t{ms}\t{spent}\t{}", join(&words).replace('\n', " ")).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Whether `path` is one of `files`, under whatever name.
+fn is_one_of(path: &std::path::Path, files: &[PathBuf]) -> bool {
+    std::fs::canonicalize(path).is_ok_and(|p| files.iter().any(|f| std::fs::canonicalize(f).is_ok_and(|f| f == p)))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn out_must_not_be_a_recording() {
+        let dir = std::env::temp_dir().join(format!("dictagram-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.wav");
+        std::fs::write(&file, "x").unwrap();
+        assert!(super::is_one_of(&dir.join(".").join("a.wav"), std::slice::from_ref(&file)));
+        assert!(!super::is_one_of(&dir.join("new.tsv"), &[file]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

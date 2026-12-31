@@ -40,8 +40,8 @@ pub fn describe(mods: u16, sym: u32) -> Option<String> {
             out.push('+');
         }
     }
-    // a letter on its own would take that letter away from every program
-    (mods != 0 || sym >= 0xffbe).then(|| out + &key)
+    // a letter on its own, or with Shift only, would take that letter away from every program
+    (mods & !u16::from(ModMask::SHIFT) != 0 || sym >= 0xffbe).then(|| out + &key)
 }
 
 /// Num Lock and Caps Lock must not stop a shortcut from working.
@@ -139,6 +139,8 @@ mod tests {
             assert_eq!(describe(mods, sym).as_deref(), Some(name));
         }
         assert_eq!(describe(0, 'a' as u32), None);
+        assert_eq!(describe(ModMask::SHIFT.into(), 'a' as u32), None, "Shift + A would take capital A away");
+        assert_eq!(describe(ModMask::SHIFT.into(), 0xffc5).as_deref(), Some("shift+f8"));
         assert_eq!(parse("ctrl+nonsense"), None);
     }
 

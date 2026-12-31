@@ -28,6 +28,8 @@ The first start asks which languages to download (about 35 MB each).
 | Ctrl + Shift + Space | start and finish |
 | Escape | throw the dictation away |
 
+Locking the screen or going to sleep ends a dictation; its words are copied, never typed.
+
 `dictagram --toggle` starts or ends dictation (for your own shortcuts), `dictagram --quit` stops it.
 Terminals are pasted into with Ctrl + Shift + V.
 

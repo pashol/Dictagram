@@ -1,6 +1,7 @@
 #![allow(non_snake_case)]
 //! Dictagram: hold the key, speak, and the text lands where you were typing.
 mod audio;
+mod away;
 mod canvas;
 mod download;
 mod downloads;
@@ -52,6 +53,8 @@ pub(crate) enum Ev {
     Choose(u32),
     ShowPage,
     Toggle,
+    /// The screen locks or the PC goes to sleep.
+    Away,
     Quit,
     Picked(Pick, Vec<PathBuf>),
 }
@@ -123,6 +126,9 @@ impl Timers {
     }
 }
 
+/// A target that is no window: the words are only copied.
+const NOWHERE: u32 = u32::MAX;
+
 /// Which list the floating menu shows.
 #[derive(Clone, Copy)]
 enum Menu { Tray, Language, Mic, Silence, Files }
@@ -192,6 +198,8 @@ struct App {
     tap: bool,
     /// Hands-free: stays open until the next press.
     latched: bool,
+    /// The mouse was used with the talk key down.
+    spoiled: bool,
 
     // the menu
     menu: Vec<popup::Entry>,
@@ -321,7 +329,7 @@ impl App {
             Err(e) => self.message = e,
         }
         (self.visible, self.finishing, self.since, self.spoken) = (true, false, Instant::now(), Duration::ZERO);
-        (self.latched, self.tap, self.down) = (true, false, None);
+        (self.latched, self.tap, self.down, self.spoiled) = (true, false, None, false);
         (self.pill, self.copied) = (Default::default(), None);
         self.heard.clear();
         jobs::DICTATING.store(true, Ordering::SeqCst);
@@ -362,7 +370,10 @@ impl App {
         match what {
             Talk::Release => {
                 if let Some(t) = self.down.take() {
-                    if t.elapsed() >= Duration::from_millis(350) {
+                    // Right Ctrl + click or wheel with nothing said: nothing was meant
+                    if std::mem::take(&mut self.spoiled) && self.shared.lock().unwrap().words.is_empty() {
+                        self.cancel();
+                    } else if t.elapsed() >= Duration::from_millis(350) {
                         self.finish();
                     } else {
                         self.tap = true;
@@ -443,6 +454,14 @@ impl App {
         self.pending.remove(&self.utterance);
         let _ = self.tx.send(Cmd::Cancel);
         self.hide();
+    }
+
+    /// The screen locks or the PC goes to sleep: nobody should stay recorded behind a locked
+    /// screen, and nothing may be typed at it.
+    fn away(&mut self) {
+        self.down = None;
+        self.finish();
+        self.pending.values_mut().for_each(|target| *target = NOWHERE);
     }
 
     fn hide(&mut self) {
@@ -557,12 +576,14 @@ impl App {
             history::add(&mut self.history, text);
         }
         let d = x::get();
-        if target != 0 && d.place_of(target).is_some() && d.active() != target {
+        if target != 0 && target != NOWHERE && d.place_of(target).is_some() && d.active() != target {
             d.activate(target);
             std::thread::sleep(Duration::from_millis(120));
         }
         let window = d.active();
-        let paste = self.cfg.paste && window != self.page && !d.takes_no_text(window);
+        // never into another program: the one it started in may not have come back to the front
+        let strayed = sys::strayed(target, window, |w| d.pid_of(w));
+        let paste = self.cfg.paste && !strayed && window != self.page && !d.takes_no_text(window);
         self.put_away(id);
         self.type_out(window, text, paste);
         true
@@ -770,8 +791,10 @@ impl App {
         self.close_menu();
         match id {
             1 => {
-                self.start();
-                self.target = 0; // wherever the focus is when you finish
+                if !self.visible || self.finishing {
+                    self.start();
+                    self.target = 0; // wherever the focus is when you finish
+                }
             }
             2 => {
                 (self.tab, self.scroll) = (Tab::Files, 0.0);
@@ -1069,6 +1092,7 @@ impl App {
             Ev::Choose(id) => self.choose(id),
             Ev::ShowPage => self.show_page(),
             Ev::Toggle => self.toggle_dictation(),
+            Ev::Away => self.away(),
             Ev::Quit => self.quit = true,
             Ev::Picked(what, paths) => self.picked(what, paths),
         }
@@ -1099,7 +1123,12 @@ impl App {
             }
             Event::XinputRawKeyPress(k) => self.raw_key(k.detail as u8, true),
             Event::XinputRawKeyRelease(k) => self.raw_key(k.detail as u8, false),
-            Event::XinputRawButtonPress(k) if k.detail <= 3 => {
+            // 4 to 7 are the wheel, which moves no caret
+            Event::XinputRawButtonPress(k) if k.detail <= 7 => {
+                self.spoiled |= self.down.is_some();
+                if k.detail > 3 {
+                    return;
+                }
                 let (px, py, _) = d.pointer();
                 let ours = [self.page, self.main, self.popup].iter().any(|&w| d.place_of(w).is_some_and(|r| r.holds(px, py)));
                 if !ours {
@@ -1228,6 +1257,7 @@ fn run(dictate: bool, hidden: bool) -> Result<(), String> {
     let (page, page_size) = page::create(s)?;
     keys::watch()?;
     listen();
+    away::watch();
     std::thread::spawn(move || {
         while let Ok(event) = d.conn.wait_for_event() {
             post(Ev::X(event));
@@ -1247,7 +1277,7 @@ fn run(dictate: bool, hidden: bool) -> Result<(), String> {
         painter: Painter::new(), cfg, shared, tx, files, staged: Vec::new(), status: String::new(),
         mic: None, visible: false, finishing: false, utterance: 0, pending: HashMap::new(), target: 0, since: now, spoken: Duration::ZERO,
         message: String::new(), centre: 0, bottom: 0, ps: s, hits: Vec::new(), born: now, back: None,
-        heard: String::new(), pill: Default::default(), swapped: now, copied: None, down: None, tap: false, latched: false,
+        heard: String::new(), pill: Default::default(), swapped: now, copied: None, down: None, tap: false, latched: false, spoiled: false,
         menu: Vec::new(), menu_kind: Menu::Tray, menu_hits: Vec::new(), menu_back: None, menu_at: (0, 0), menu_born: now, menu_closed: None, menu_open: false, menu_s: s, menu_from: None, hover: 0,
         s, glass: false, tab: Tab::Dictation, scroll: 0.0, full: 0.0, capturing: false, page_hits: Vec::new(), page_hover: None, flip: None, entered: now,
         onboard: None, listed: Default::default(), query: String::new(), board: Default::default(), history: history::load(), heard_at: (now, 0),

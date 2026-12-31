@@ -83,12 +83,31 @@ pub fn export(path: &Path, words: &[tinyasr::Word], style: subs::Style, formats:
     for (ext, text) in files {
         // never overwrite a file that is already there (your own lyrics or subtitles)
         let mut out = path.with_extension(ext);
-        if out.exists() {
-            out = path.with_extension(format!("dictagram.{ext}"));
+        let mut n = 1;
+        while out.exists() {
+            out = path.with_extension(if n == 1 { format!("dictagram.{ext}") } else { format!("dictagram{n}.{ext}") });
+            n += 1;
         }
         let text = if ext == "srt" { format!("\u{feff}{}", text.replace('\n', "\r\n")) } else { text };
         std::fs::write(&out, text).map_err(|e| format!("{}: {e}", out.display()))?;
         written.push(out);
     }
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn export_never_writes_over_an_earlier_one() {
+        let dir = std::env::temp_dir().join(format!("dictagram-export-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let words = [tinyasr::Word { text: "hello".into(), start: 0.0, end: 1.0, join: false }];
+        let run = || super::export(&dir.join("a.wav"), &words, super::subs::Style::Standard, "srt").unwrap().remove(0);
+        let (first, second) = (run(), run());
+        std::fs::write(&second, "edited by hand").unwrap();
+        let third = run();
+        assert!(first != second && second != third && first != third);
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "edited by hand");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
